@@ -53,10 +53,21 @@ export async function listFolders(acc: AccountLike): Promise<
 > {
   return withImap(acc, async (client) => {
     const raw: ListResponse[] = await client.list();
+    // One folder per kind, the same one the send, draft and delete tools use,
+    // so a look-alike such as "Sent Items" is never labelled as Sent.
+    const chosen = new Map<string, string>();
+    for (const kind of Object.keys(APPLE_NAMES) as SpecialKind[]) {
+      const f = pickSpecial(raw, kind, acc.imapHost);
+      if (f) chosen.set(f.path, kind);
+    }
     return raw.map((f) => ({
       path: f.path,
       name: f.name,
-      specialUse: f.specialUse ?? null,
+      specialUse:
+        chosen.get(f.path) ??
+        (f.specialUse && f.specialUse !== "\\Inbox" && (Object.keys(APPLE_NAMES) as string[]).includes(f.specialUse)
+          ? null
+          : f.specialUse ?? null),
       subscribed: f.subscribed,
     }));
   });
@@ -557,26 +568,58 @@ export async function copyMessages(
   });
 }
 
-// Pick the Sent mailbox the user's mail app shows. iCloud accounts can hold
-// both "Sent Messages" (what Apple Mail uses) and "Sent Items" (made by Outlook
-// or iCloud for Windows), and imapflow's name guess may land on the wrong one.
-// Order: Apple's own name on iCloud, then a folder the server flags \Sent,
-// then imapflow's guess, then any common Sent name.
-const SENT_NAME_RE =
-  /^(sent|sent messages|sent items|sent mail|envoy[eé]s?|éléments envoyés|gesendet|posta inviata|inviati|enviad[oa]s?)$/i;
+// Pick the special mailbox the user's mail app shows. iCloud accounts can hold
+// Apple's own folders ("Sent Messages", "Deleted Messages") next to look-alikes
+// made by Outlook or iCloud for Windows ("Sent Items", "Deleted Items"), and
+// imapflow's name guess may land on the look-alike. Order: Apple's own name on
+// iCloud, then a folder the server itself flags, then imapflow's guess, then
+// any common name for that kind of folder.
+type SpecialKind = "\\Sent" | "\\Drafts" | "\\Trash" | "\\Junk" | "\\Archive";
 
-async function findSentFolder(client: ImapFlow, imapHost?: string): Promise<string | null> {
-  const all = await client.list();
-  if (imapHost && /(^|\.)mail\.me\.com$/i.test(imapHost)) {
-    const apple = all.find((f) => f.name.toLowerCase() === "sent messages");
-    if (apple) return apple.path;
+const APPLE_NAMES: Record<SpecialKind, string> = {
+  "\\Sent": "sent messages",
+  "\\Drafts": "drafts",
+  "\\Trash": "deleted messages",
+  "\\Junk": "junk",
+  "\\Archive": "archive",
+};
+
+const COMMON_NAMES: Record<SpecialKind, RegExp> = {
+  "\\Sent":
+    /^(sent|sent messages|sent items|sent mail|envoy[eé]s?|éléments envoyés|gesendet|posta inviata|inviati|enviad[oa]s?)$/i,
+  "\\Drafts": /^(drafts?|brouillons|entw[uü]rfe|bozze|borradores)$/i,
+  "\\Trash": /^(trash|deleted messages|deleted items|deleted|corbeille|papierkorb)$/i,
+  "\\Junk": /^(junk|junk e-?mail|spam|bulk mail|courrier ind[eé]sirable)$/i,
+  "\\Archive": /^(archive|archives|all mail)$/i,
+};
+
+function isICloud(imapHost?: string | null): boolean {
+  return !!imapHost && /(^|\.)mail\.me\.com$/i.test(imapHost);
+}
+
+export function pickSpecial(
+  all: ListResponse[],
+  kind: SpecialKind,
+  imapHost?: string | null,
+): ListResponse | null {
+  if (isICloud(imapHost)) {
+    const apple = all.find((f) => f.name.toLowerCase() === APPLE_NAMES[kind]);
+    if (apple) return apple;
   }
-  const serverFlagged = all.find((f) => f.flags?.has("\\Sent"));
-  if (serverFlagged) return serverFlagged.path;
-  const byUse = all.find((f) => f.specialUse === "\\Sent");
-  if (byUse) return byUse.path;
-  const byName = all.find((f) => SENT_NAME_RE.test(f.name));
-  return byName?.path ?? null;
+  return (
+    all.find((f) => f.flags?.has(kind)) ??
+    all.find((f) => f.specialUse === kind) ??
+    all.find((f) => COMMON_NAMES[kind].test(f.name)) ??
+    null
+  );
+}
+
+async function findSpecialFolder(
+  client: ImapFlow,
+  kind: SpecialKind,
+  imapHost?: string | null,
+): Promise<string | null> {
+  return pickSpecial(await client.list(), kind, imapHost)?.path ?? null;
 }
 
 export interface SaveSentResult {
@@ -592,7 +635,7 @@ export async function saveToSentFolder(
 ): Promise<SaveSentResult> {
   try {
     return await withImap(acc, async (client) => {
-      const sent = await findSentFolder(client, acc.imapHost);
+      const sent = await findSpecialFolder(client, "\\Sent", acc.imapHost);
       if (!sent) return { ok: false, folder: null, error: "no Sent folder detected" };
       await client.append(sent, rawMime, ["\\Seen"]);
       return { ok: true, folder: sent };
@@ -602,14 +645,6 @@ export async function saveToSentFolder(
   }
 }
 
-async function findDraftsFolder(client: ImapFlow): Promise<string | null> {
-  const all = await client.list();
-  const byUse = all.find((f) => f.specialUse === "\\Drafts");
-  if (byUse) return byUse.path;
-  const byName = all.find((f) => /^(drafts?|brouillons|entw[uü]rfe|bozze|borradores)$/i.test(f.name));
-  return byName?.path ?? null;
-}
-
 /** Append a composed message to the Drafts folder, flagged as a draft. */
 export async function saveToDraftsFolder(
   acc: AccountLike,
@@ -617,7 +652,7 @@ export async function saveToDraftsFolder(
 ): Promise<SaveSentResult> {
   try {
     return await withImap(acc, async (client) => {
-      const drafts = await findDraftsFolder(client);
+      const drafts = await findSpecialFolder(client, "\\Drafts", acc.imapHost);
       if (!drafts) return { ok: false, folder: null, error: "no Drafts folder detected" };
       await client.append(drafts, rawMime, ["\\Draft", "\\Seen"]);
       return { ok: true, folder: drafts };
@@ -653,16 +688,6 @@ export async function saveToNamedFolder(
   }
 }
 
-async function findTrashFolder(client: ImapFlow): Promise<string | null> {
-  const all = await client.list();
-  const byUse = all.find((f) => f.specialUse === "\\Trash");
-  if (byUse) return byUse.path;
-  const byName = all.find((f) =>
-    /^(trash|corbeille|deleted items|deleted|papierkorb)$/i.test(f.name),
-  );
-  return byName?.path ?? null;
-}
-
 export interface DeleteResult {
   deleted: number;
   moved_to_trash: boolean;
@@ -678,7 +703,7 @@ export async function deleteMessages(
   return withImap(acc, async (client) => {
     const range = uidRange(uids);
     if (!opts.permanent) {
-      const trash = await findTrashFolder(client);
+      const trash = await findSpecialFolder(client, "\\Trash", acc.imapHost);
       if (trash && trash !== folder) {
         const lock = await client.getMailboxLock(folder);
         try {
