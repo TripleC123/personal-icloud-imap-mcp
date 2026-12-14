@@ -319,6 +319,7 @@ oauth_tokens(id, access_token_hash UNIQUE, refresh_token_hash,
 - **Format:** entries separated by commas, semicolons or whitespace; case-insensitive.
   - `alice@example.com` — that exact address.
   - `example.com` or `@example.com` — any address at that domain. Exact domain only: `sub.example.com` is **not** covered and must be listed separately.
+  - `*` — any address. Use this only if your MCP client confirms each send with you, since `send_message` can already reach any address.
 - **Rule:** every recipient in `to`, `cc` **and** `bcc` must match. If one does not, nothing is sent and the tool returns `forward refused: recipient(s) not allowed by FORWARD_ALLOWLIST: …` naming the refused addresses.
 - **Default:** empty or unset = every forward is refused, so the feature is off until you opt in.
 - **Applies to** `forward_message` only; `send_message` and `reply_message` are not affected.
