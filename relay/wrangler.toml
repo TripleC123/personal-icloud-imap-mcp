@@ -1,0 +1,32 @@
+# Cloudflare Worker that relays mail to iCloud SMTP (smtp.mail.me.com:587)
+# for an app host that blocks outbound SMTP (e.g. Railway below Pro).
+# Setup steps: see README.md in this folder.
+name = "icloud-smtp-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Only the production workers.dev URL answers; no per-version preview URLs.
+workers_dev = true
+preview_urls = false
+
+[vars]
+SMTP_HOST = "smtp.mail.me.com"
+SMTP_PORT = "587"
+DAILY_MAX_MESSAGES = "50"
+DAILY_MAX_RECIPIENTS = "200"
+DAILY_MAX_VERIFIES = "50"
+
+# Secrets (set with `npx wrangler secret put NAME`, never in this file):
+#   RELAY_SECRET  shared secret the app sends as "Authorization: Bearer ..."
+#   SMTP_USER     full iCloud address, e.g. you@icloud.com
+#   SMTP_PASS     an app-specific password made just for this relay
+#   SMTP_FROM     the only address mail may be sent from (usually = SMTP_USER)
+
+[[durable_objects.bindings]]
+name = "SEND_LOG"
+class_name = "SendLog"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SendLog"]

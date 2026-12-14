@@ -605,12 +605,42 @@ export async function saveToDraftsFolder(
   acc: AccountLike,
   rawMime: Buffer,
 ): Promise<SaveSentResult> {
-  return withImap(acc, async (client) => {
-    const drafts = await findDraftsFolder(client);
-    if (!drafts) return { ok: false, folder: null, error: "no Drafts folder detected" };
-    await client.append(drafts, rawMime, ["\\Draft", "\\Seen"]);
-    return { ok: true, folder: drafts };
-  });
+  try {
+    return await withImap(acc, async (client) => {
+      const drafts = await findDraftsFolder(client);
+      if (!drafts) return { ok: false, folder: null, error: "no Drafts folder detected" };
+      await client.append(drafts, rawMime, ["\\Draft", "\\Seen"]);
+      return { ok: true, folder: drafts };
+    });
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * Append a message to a folder by name, creating the folder if it is
+ * missing. Never throws.
+ */
+export async function saveToNamedFolder(
+  acc: AccountLike,
+  name: string,
+  rawMime: Buffer,
+  flags: string[],
+): Promise<SaveSentResult> {
+  try {
+    return await withImap(acc, async (client) => {
+      const all = await client.list();
+      let path = all.find((f) => f.name === name || f.path === name)?.path;
+      if (!path) {
+        await client.mailboxCreate(name);
+        path = name;
+      }
+      await client.append(path, rawMime, flags);
+      return { ok: true, folder: path };
+    });
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 async function findTrashFolder(client: ImapFlow): Promise<string | null> {

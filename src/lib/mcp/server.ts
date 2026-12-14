@@ -26,6 +26,7 @@ import {
 } from "@/lib/imap";
 import type { OutgoingAttachment } from "@/lib/smtp";
 import { escapeHtml, sanitizeSignatureHtml, saveDraft, sendMail } from "@/lib/smtp";
+import { relayConfig } from "@/lib/relay";
 import { disallowedForwardRecipients } from "@/lib/forwardAllowlist";
 import { signAttachmentToken } from "@/lib/auth/attachmentToken";
 import { appBaseUrl } from "@/lib/auth/oauth";
@@ -267,7 +268,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Send email",
       description:
-        "Send an email through the account's SMTP. Before drafting, call list_accounts and follow the chosen account's `writingStyleInstructions` verbatim — it encodes language, tone, greetings, length and any custom rules the user configured. The HTML signature is appended when include_signature=true. File attachments are accepted as base64. A copy of the sent message is IMAP-appended to the Sent folder for every provider except Gmail (which already saves to Sent through SMTP).",
+        "Send an email through the account's SMTP. Before drafting, call list_accounts and follow the chosen account's `writingStyleInstructions` verbatim — it encodes language, tone, greetings, length and any custom rules the user configured. The HTML signature is appended when include_signature=true. File attachments are accepted as base64. A copy of the sent message is IMAP-appended to the Sent folder for every provider except Gmail (which already saves to Sent through SMTP). When the server sends through its SMTP relay, a failed send is saved to Drafts and an unclear one to the \"Send Status Unknown\" folder; the error text says which. Never retry a send whose status is unknown without the user's say.",
       inputSchema: {
         account_id: z.string().uuid(),
         to: z.array(z.string().email()).min(1),
@@ -278,6 +279,12 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         body_html: z.string().optional(),
         include_signature: z.boolean().default(true),
         attachments: z.array(attachmentSchema).optional(),
+        confirm_resend: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Leave false. Set true only when the user confirmed they want a second copy of a message that was already sent, or may have been, in the last 45 minutes.",
+          ),
       },
     },
     async (args) => {
@@ -287,6 +294,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         }
         const acc = await requireAccount(ctx.userId, args.account_id);
         const result = await sendMail(acc, {
+          confirmResend: args.confirm_resend,
           to: args.to,
           cc: args.cc,
           bcc: args.bcc,
@@ -297,6 +305,33 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           attachments: toOutgoing(args.attachments),
         });
         return jsonResult(result);
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "check_send_status",
+    {
+      title: "Check send status",
+      description:
+        "Look up how a send through the SMTP relay ended, by the request_id given in a send's result or error. Use it to settle a send whose status was unknown. The relay keeps this record for 7 days.",
+      inputSchema: {
+        request_id: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/),
+      },
+    },
+    async (args) => {
+      try {
+        const relay = relayConfig();
+        if (!relay) return errorResult(new Error("this server does not send through a relay"));
+        if (typeof relay === "string") return errorResult(new Error(`relay misconfigured: ${relay}`));
+        const res = await fetch(`${relay.url}/status/${args.request_id}`, {
+          headers: { authorization: `Bearer ${relay.secret}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        return jsonResult(body);
       } catch (e) {
         return errorResult(e);
       }
@@ -413,6 +448,12 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         quote_original: z.boolean().default(true),
         reply_all: z.boolean().default(false),
         attachments: z.array(attachmentSchema).optional(),
+        confirm_resend: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Leave false. Set true only when the user confirmed they want a second copy of a message that was already sent, or may have been, in the last 45 minutes.",
+          ),
       },
     },
     async (args) => {
@@ -455,6 +496,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         }
 
         const result = await sendMail(acc, {
+          confirmResend: args.confirm_resend,
           to: to.filter(Boolean) as string[],
           cc,
           subject,
@@ -489,6 +531,12 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         comment_html: z.string().optional(),
         mode: z.enum(["inline", "attachment"]).default("inline"),
         include_signature: z.boolean().default(true),
+        confirm_resend: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Leave false. Set true only when the user confirmed they want a second copy of a message that was already sent, or may have been, in the last 45 minutes.",
+          ),
       },
     },
     async (args) => {
@@ -570,6 +618,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         }
 
         const result = await sendMail(acc, {
+          confirmResend: args.confirm_resend,
           to: args.to,
           cc: args.cc,
           bcc: args.bcc,

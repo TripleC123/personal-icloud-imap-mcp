@@ -3,7 +3,16 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import DOMPurify from "isomorphic-dompurify";
 import { decrypt } from "@/lib/crypto";
 import type { MailAccount } from "@/lib/db/schema";
-import { saveToDraftsFolder, saveToSentFolder, type AccountLike } from "@/lib/imap";
+import { saveToDraftsFolder, saveToNamedFolder, saveToSentFolder, type AccountLike } from "@/lib/imap";
+import {
+  MAX_MESSAGE_BYTES,
+  newRequestId,
+  relayConfig,
+  sendViaRelay,
+  toSmtpData,
+  verifyRelay,
+} from "@/lib/relay";
+import { claim, fingerprint, settle } from "@/lib/send-ledger";
 
 export type SmtpAccountLike = Pick<
   MailAccount,
@@ -48,6 +57,12 @@ function buildTransport(acc: SmtpAccountLike) {
 }
 
 export async function testSmtpConnection(acc: SmtpAccountLike): Promise<void> {
+  const relay = relayConfig();
+  if (typeof relay === "string") throw new Error(`relay misconfigured: ${relay}`);
+  if (relay) {
+    await verifyRelay(relay);
+    return;
+  }
   const transport = buildTransport(acc);
   try {
     await transport.verify();
@@ -90,9 +105,18 @@ export interface SendMailInput {
    * Gmail (which saves to Sent through its SMTP on its own).
    */
   saveToSent?: boolean;
+  /**
+   * Send even though the same message was sent (or may have been) in the
+   * last 45 minutes. Only when the user confirmed a second copy.
+   */
+  confirmResend?: boolean;
 }
 
 export interface SendMailResult {
+  /** "relay" when sent through the SMTP relay, "smtp" when direct. */
+  via: "relay" | "smtp";
+  /** The relay's id for this send, for check_send_status. */
+  requestId?: string;
   messageId: string;
   accepted: string[];
   rejected: string[];
@@ -141,22 +165,38 @@ export function escapeHtml(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function buildRawMime(
-  mailOptions: Parameters<typeof nodemailer.createTransport>[0] extends never
-    ? never
-    : Parameters<nodemailer.Transporter["sendMail"]>[0],
-): Promise<{ raw: Buffer; envelope: nodemailer.SendMailOptions["envelope"]; messageId: string }> {
+interface BuiltMime {
+  /** The message as sent: no Bcc header. */
+  raw: Buffer;
+  envelope: { from: string; to: string[] };
+  messageId: string;
+  /** Same message (same Date and Message-ID) with the Bcc header kept, for copies the user keeps. */
+  rawWithBcc: () => Promise<Buffer>;
+}
+
+function buildRawMime(mailOptions: nodemailer.SendMailOptions): Promise<BuiltMime> {
   return new Promise((resolve, reject) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const composer = new MailComposer(mailOptions as any);
-    const node = composer.compile();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const envelope = (node as any).getEnvelope();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const messageId: string = (node as any).messageId();
+    const node = composer.compile() as any;
+    const envelope = node.getEnvelope();
+    const messageId: string = node.messageId();
     node.build((err: Error | null, buf: Buffer) => {
-      if (err) reject(err);
-      else resolve({ raw: buf, envelope, messageId });
+      if (err) return reject(err);
+      const hasBcc = !!mailOptions.bcc && String(mailOptions.bcc).trim() !== "";
+      const rawWithBcc = () =>
+        hasBcc
+          ? new Promise<Buffer>((res, rej) => {
+              node.keepBcc = true;
+              node.build((e: Error | null, b: Buffer) => {
+                node.keepBcc = false;
+                if (e) rej(e);
+                else res(b);
+              });
+            })
+          : Promise.resolve(buf);
+      resolve({ raw: buf, envelope, messageId, rawWithBcc });
     });
   });
 }
@@ -216,68 +256,208 @@ export async function saveDraft(
   acc: SmtpAccountLike,
   input: SendMailInput,
 ): Promise<SaveDraftResult> {
-  const { raw, messageId } = await buildRawMime(buildMailOptions(acc, input));
-  const r = await saveToDraftsFolder(acc, raw);
+  const built = await buildRawMime(buildMailOptions(acc, input));
+  const { messageId } = built;
+  const r = await saveToDraftsFolder(acc, await built.rawWithBcc());
   return { ok: r.ok, folder: r.folder, messageId, error: r.error };
 }
 
-export async function sendMail(
+/** Folder that gets a copy when the result of a relay send is unclear. */
+export const UNKNOWN_FOLDER = "Send Status Unknown";
+
+/**
+ * A send that did not go out, or whose result is unclear. The message is
+ * written for the person reading the tool result: the first sentence says
+ * what happened.
+ */
+export class SendFailedError extends Error {
+  constructor(
+    message: string,
+    public outcome: "not_sent" | "unknown",
+    public requestId?: string,
+  ) {
+    super(message);
+  }
+}
+
+function dedupe(addrs: string[]): string[] {
+  const seen = new Set<string>();
+  return addrs.filter((a) => {
+    const k = a.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+function sentCopyPolicy(acc: SmtpAccountLike, input: SendMailInput): boolean {
+  return input.saveToSent === true
+    ? true
+    : input.saveToSent === false
+      ? false
+      : !smtpAutoSavesToSent(acc.smtpHost);
+}
+
+async function saveSentCopy(
   acc: SmtpAccountLike,
   input: SendMailInput,
+  built: BuiltMime,
+): Promise<SendMailResult["savedToSent"]> {
+  if (sentCopyPolicy(acc, input)) {
+    let raw = built.raw;
+    try {
+      raw = await built.rawWithBcc();
+    } catch {
+      /* keep the copy without Bcc */
+    }
+    const r = await saveToSentFolder(acc, raw);
+    return { attempted: true, ok: r.ok, folder: r.folder, error: r.error };
+  }
+  if (smtpAutoSavesToSent(acc.smtpHost)) {
+    return { attempted: false, ok: true, skippedReason: "provider auto-saves to Sent via SMTP (Gmail)" };
+  }
+  return { attempted: false, ok: false, skippedReason: "saveToSent=false" };
+}
+
+/** Keep a copy the user can find, without ever throwing. */
+async function keepCopy(
+  built: BuiltMime,
+  save: (raw: Buffer) => Promise<{ ok: boolean; folder?: string | null; error?: string }>,
+): Promise<string> {
+  try {
+    const r = await save(await built.rawWithBcc());
+    return r.ok ? `a copy was saved to the ${r.folder} folder` : `saving a copy failed (${r.error})`;
+  } catch (e) {
+    return `saving a copy failed (${e instanceof Error ? e.message : String(e)})`;
+  }
+}
+
+async function sendThroughRelay(
+  acc: SmtpAccountLike,
+  input: SendMailInput,
+  built: BuiltMime,
+  relay: { url: string; secret: string },
+): Promise<SendMailResult> {
+  const data = toSmtpData(built.raw);
+  const rcptTo = dedupe(built.envelope.to);
+  const requestId = newRequestId();
+  const toDrafts = () => keepCopy(built, (raw) => saveToDraftsFolder(acc, raw));
+
+  if (data.length > MAX_MESSAGE_BYTES) {
+    const copy = await toDrafts();
+    throw new SendFailedError(
+      `Not sent: the message is larger than iCloud's 20 MB limit. Nothing went out; ${copy}.`,
+      "not_sent",
+    );
+  }
+
+  const r = await sendViaRelay(relay, { mailFrom: built.envelope.from, rcptTo, data, requestId });
+
+  if (r.outcome === "sent") {
+    // Nothing after this point may throw: the message is out.
+    let savedToSent: SendMailResult["savedToSent"];
+    try {
+      savedToSent = await saveSentCopy(acc, input, built);
+    } catch (e) {
+      savedToSent = { attempted: true, ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+    return {
+      via: "relay",
+      requestId,
+      messageId: built.messageId,
+      accepted: rcptTo,
+      rejected: [],
+      savedToSent,
+    };
+  }
+
+  if (r.outcome === "not_sent") {
+    const copy = await toDrafts();
+    throw new SendFailedError(
+      `Not sent: ${r.detail}. Nothing went out; ${copy}, so it can be sent from Mail later.`,
+      "not_sent",
+      requestId,
+    );
+  }
+
+  const copy = await keepCopy(built, (raw) =>
+    saveToNamedFolder(acc, UNKNOWN_FOLDER, raw, ["\\Seen", "\\Flagged"]),
+  );
+  throw new SendFailedError(
+    `Send status unknown: the message may or may not have gone out (${r.detail}). Do not send it again until the user checks their Sent folder or with a recipient; check_send_status with request_id ${requestId} may settle it later. For reference, ${copy}.`,
+    "unknown",
+    requestId,
+  );
+}
+
+async function sendDirect(
+  acc: SmtpAccountLike,
+  input: SendMailInput,
+  built: BuiltMime,
 ): Promise<SendMailResult> {
   const transport = buildTransport(acc);
   try {
-    const mailOptions = buildMailOptions(acc, input);
-
-    // Compose the raw MIME once so we can both feed it to SMTP and APPEND
-    // the exact same bytes to IMAP — guarantees the Sent copy matches what
-    // the recipient got on the wire (same Message-ID, same Date, same
-    // multipart boundaries).
-    const { raw, envelope, messageId } = await buildRawMime(mailOptions);
-
-    const info = await transport.sendMail({ envelope, raw, messageId });
-
-    const shouldAppend =
-      input.saveToSent === true
-        ? true
-        : input.saveToSent === false
-          ? false
-          : !smtpAutoSavesToSent(acc.smtpHost);
-
-    let savedToSent: SendMailResult["savedToSent"] = {
-      attempted: false,
-      ok: false,
-    };
-    if (shouldAppend) {
-      const r = await saveToSentFolder(acc, raw);
-      savedToSent = {
-        attempted: true,
-        ok: r.ok,
-        folder: r.folder,
-        error: r.error,
-      };
-    } else if (smtpAutoSavesToSent(acc.smtpHost)) {
-      savedToSent = {
-        attempted: false,
-        ok: true,
-        skippedReason: "provider auto-saves to Sent via SMTP (Gmail)",
-      };
-    } else {
-      savedToSent = {
-        attempted: false,
-        ok: false,
-        skippedReason: "saveToSent=false",
-      };
-    }
-
+    const info = await transport.sendMail({
+      envelope: built.envelope,
+      raw: built.raw,
+      messageId: built.messageId,
+    });
+    const savedToSent = await saveSentCopy(acc, input, built);
     return {
-      messageId: info.messageId ?? messageId,
+      via: "smtp",
+      messageId: info.messageId ?? built.messageId,
       accepted: (info.accepted as string[]) ?? [],
       rejected: (info.rejected as string[]) ?? [],
       savedToSent,
     };
   } finally {
     transport.close();
+  }
+}
+
+export async function sendMail(
+  acc: SmtpAccountLike,
+  input: SendMailInput,
+): Promise<SendMailResult> {
+  const relay = relayConfig();
+  const mailOptions = buildMailOptions(acc, input);
+
+  // Compose the raw MIME once so SMTP and the IMAP copy carry the exact
+  // same bytes (same Message-ID, same Date, same multipart boundaries).
+  const built = await buildRawMime(mailOptions);
+
+  if (typeof relay === "string") {
+    const copy = await keepCopy(built, (raw) => saveToDraftsFolder(acc, raw));
+    throw new SendFailedError(
+      `Not sent: the server's relay settings are incomplete (${relay}). Nothing went out; ${copy}.`,
+      "not_sent",
+    );
+  }
+
+  const fp = fingerprint({
+    account: `${acc.email}|${acc.smtpHost}`,
+    recipients: built.envelope.to,
+    subject: input.subject,
+    text: input.text,
+    html: input.html,
+    inReplyTo: input.inReplyTo,
+    attachments: (input.attachments ?? []).map(
+      (a) => a.content ?? Buffer.from(a.contentBase64, "base64"),
+    ),
+  });
+  claim(fp, input.confirmResend === true);
+  let outcome: "sent" | "not_sent" | "unknown" = "not_sent";
+  try {
+    const result = relay
+      ? await sendThroughRelay(acc, input, built, relay)
+      : await sendDirect(acc, input, built);
+    outcome = "sent";
+    return result;
+  } catch (e) {
+    if (e instanceof SendFailedError) outcome = e.outcome;
+    throw e;
+  } finally {
+    settle(fp, outcome);
   }
 }
 
