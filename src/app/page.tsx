@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { SignedIn, SignedOut, SignInButton, UserButton } from "@clerk/nextjs";
+import { Show, SignInButton, UserButton } from "@clerk/nextjs";
 import { CopyBlock } from "@/components/CopyButton";
 
 export default function HomePage() {
@@ -14,7 +14,7 @@ export default function HomePage() {
           <span>IMAP MCP</span>
         </Link>
         <div className="topnav-links">
-          <SignedIn>
+          <Show when="signed-in">
             <Link href="/accounts" className="btn btn-ghost btn-sm">
               My accounts
             </Link>
@@ -22,12 +22,12 @@ export default function HomePage() {
               Connect to Claude
             </Link>
             <UserButton />
-          </SignedIn>
-          <SignedOut>
+          </Show>
+          <Show when="signed-out">
             <SignInButton mode="modal">
               <button className="btn btn-primary btn-sm">Sign in</button>
             </SignInButton>
-          </SignedOut>
+          </Show>
         </div>
       </nav>
 
@@ -38,15 +38,15 @@ export default function HomePage() {
           any other MCP-compatible client — securely, without ever sharing your passwords.
         </p>
         <div className="hero-actions">
-          <SignedIn>
+          <Show when="signed-in">
             <Link href="/accounts" className="btn btn-primary">
               Manage my accounts →
             </Link>
             <Link href="/connect" className="btn">
               Connect to Claude
             </Link>
-          </SignedIn>
-          <SignedOut>
+          </Show>
+          <Show when="signed-out">
             <SignInButton mode="modal">
               <button className="btn btn-primary">Get started</button>
             </SignInButton>
@@ -58,7 +58,7 @@ export default function HomePage() {
             >
               What is MCP?
             </a>
-          </SignedOut>
+          </Show>
         </div>
       </section>
 
@@ -104,7 +104,7 @@ export default function HomePage() {
           </div>
         </div>
 
-        <SignedIn>
+        <Show when="signed-in">
           <div className="card">
             <div className="row row-between">
               <div>
@@ -120,7 +120,7 @@ export default function HomePage() {
               </Link>
             </div>
           </div>
-        </SignedIn>
+        </Show>
       </div>
     </div>
   );
