@@ -557,15 +557,25 @@ export async function copyMessages(
   });
 }
 
-async function findSentFolder(client: ImapFlow): Promise<string | null> {
+// Pick the Sent mailbox the user's mail app shows. iCloud accounts can hold
+// both "Sent Messages" (what Apple Mail uses) and "Sent Items" (made by Outlook
+// or iCloud for Windows), and imapflow's name guess may land on the wrong one.
+// Order: Apple's own name on iCloud, then a folder the server flags \Sent,
+// then imapflow's guess, then any common Sent name.
+const SENT_NAME_RE =
+  /^(sent|sent messages|sent items|sent mail|envoy[eé]s?|éléments envoyés|gesendet|posta inviata|inviati|enviad[oa]s?)$/i;
+
+async function findSentFolder(client: ImapFlow, imapHost?: string): Promise<string | null> {
   const all = await client.list();
+  if (imapHost && /(^|\.)mail\.me\.com$/i.test(imapHost)) {
+    const apple = all.find((f) => f.name.toLowerCase() === "sent messages");
+    if (apple) return apple.path;
+  }
+  const serverFlagged = all.find((f) => f.flags?.has("\\Sent"));
+  if (serverFlagged) return serverFlagged.path;
   const byUse = all.find((f) => f.specialUse === "\\Sent");
   if (byUse) return byUse.path;
-  const byName = all.find((f) =>
-    /^(sent|sent items|sent mail|envoy[eé]s?|éléments envoyés|gesendet|posta inviata|inviati|enviad[oa]s?)$/i.test(
-      f.name,
-    ),
-  );
+  const byName = all.find((f) => SENT_NAME_RE.test(f.name));
   return byName?.path ?? null;
 }
 
@@ -582,7 +592,7 @@ export async function saveToSentFolder(
 ): Promise<SaveSentResult> {
   try {
     return await withImap(acc, async (client) => {
-      const sent = await findSentFolder(client);
+      const sent = await findSentFolder(client, acc.imapHost);
       if (!sent) return { ok: false, folder: null, error: "no Sent folder detected" };
       await client.append(sent, rawMime, ["\\Seen"]);
       return { ok: true, folder: sent };
