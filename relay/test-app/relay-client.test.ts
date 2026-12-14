@@ -82,8 +82,22 @@ await assert.rejects(sendMail(acc, m), /may already have gone out/);
 // 7. status not_found -> not_sent
 reset();
 script.push(() => Object.assign(new Error("aborted"), { name: "TimeoutError" }));
-script.push(() => J({ outcome: "not_found" }, 404));
-await assert.rejects(sendMail(acc, msg()), /Not sent: the relay never received/);
+script.push(() => J({ outcome: "not_sent", stage: "received", detail: "the relay never started this send" }));
+await assert.rejects(sendMail(acc, msg()), /Not sent: the relay never started this send/);
+
+// 7b. pending then sent: keeps polling
+reset();
+script.push(() => Object.assign(new Error("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } }));
+script.push(() => J({ outcome: "pending" }));
+script.push(() => J({ outcome: "sent", smtpCode: 250 }));
+const r7 = await sendMail(acc, msg());
+assert.equal(r7.via, "relay");
+assert.equal(reqs.length, 3);
+
+// 7c. 8-bit flag
+reset(); script.push(() => J({ outcome: "sent" }));
+await sendMail(acc, msg({ text: "caf\u00e9" }));
+assert.equal(reqs[0].headers["x-relay-8bit"], "0", "nodemailer encodes text as QP, so still 7-bit");
 
 // 8. 401 -> not_sent naming the secret
 reset(); script.push(() => J({ error: "unauthorized" }, 401));

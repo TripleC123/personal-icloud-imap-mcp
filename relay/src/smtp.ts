@@ -43,6 +43,8 @@ export interface SocketLike extends Duplex {
 
 export interface SmtpParams {
   open: () => SocketLike;
+  /** Run a promise after the result is returned (Workers: ctx.waitUntil). */
+  background?: (p: Promise<unknown>) => void;
   host: string;
   ehloName: string;
   user: string;
@@ -51,6 +53,13 @@ export interface SmtpParams {
   setupTimeoutMs: number;
   /** Time allowed for the reply to the end-of-data dot. */
   finalTimeoutMs: number;
+  /** Time allowed to write the message body. */
+  dataTimeoutMs?: number;
+  /**
+   * The dot is never written later than this after the send started, so a
+   * stalled record can safely be read as not sent once it is older.
+   */
+  maxBeforeDotMs?: number;
   /** Called before each stage change; awaited. A throw aborts (before the dot). */
   onStage?: (stage: Stage) => Promise<void>;
 }
@@ -59,6 +68,8 @@ export interface Reply {
   code: number;
   lines: string[];
 }
+
+import { Buffer } from "node:buffer";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -72,6 +83,23 @@ export class SmtpProtocolError extends Error {
 }
 
 class TimeoutError extends Error {}
+
+/** Settle with p, or throw TimeoutError at the deadline. */
+async function within<T>(p: Promise<T>, deadline: number, what: string): Promise<T> {
+  const ms = deadline - Date.now();
+  if (ms <= 0) throw new TimeoutError(`timed out ${what}`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, rej) => {
+        timer = setTimeout(() => rej(new TimeoutError(`timed out ${what}`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** Reads CRLF-terminated lines and complete (possibly multiline) replies. */
 export class ReplyReader {
@@ -183,16 +211,9 @@ export function checkDataPayload(body: Uint8Array): string | null {
   return null;
 }
 
-/** Byte-sequence search. Uses Buffer's native indexOf when available. */
+/** Byte-sequence search with Buffer's native indexOf (a JS loop would blow the CPU limit). */
 export function indexOfSeq(hay: Uint8Array, needle: number[]): number {
-  const B = (globalThis as { Buffer?: { from(a: ArrayBufferLike, o: number, l: number): { indexOf(n: Uint8Array): number } } }).Buffer;
-  const n = Uint8Array.from(needle);
-  if (B) return B.from(hay.buffer, hay.byteOffset, hay.byteLength).indexOf(n);
-  outer: for (let i = 0; i + n.length <= hay.length; i++) {
-    for (let j = 0; j < n.length; j++) if (hay[i + j] !== n[j]) continue outer;
-    return i;
-  }
-  return -1;
+  return Buffer.from(hay.buffer, hay.byteOffset, hay.byteLength).indexOf(Uint8Array.from(needle));
 }
 
 interface Conn {
@@ -207,7 +228,7 @@ function attach(sock: SocketLike): Conn {
 
 async function cmd(c: Conn, line: string, deadline: number): Promise<Reply> {
   if (hasCrlf(line)) throw new SmtpProtocolError("command contains a line break");
-  await c.writer.write(enc.encode(line + "\r\n"));
+  await within(c.writer.write(enc.encode(line + "\r\n")), deadline, "sending a command");
   return c.reader.reply(deadline);
 }
 
@@ -216,7 +237,10 @@ function expect(r: Reply, ok: number[], what: string): void {
 }
 
 /** Connect, STARTTLS, EHLO, AUTH. Returns a connection ready for MAIL FROM. */
-async function openSession(p: SmtpParams, deadline: number): Promise<Conn> {
+async function openSession(
+  p: SmtpParams,
+  deadline: number,
+): Promise<{ c: Conn; exts: string[] }> {
   let c = attach(p.open());
   try {
     expect(await c.reader.reply(deadline), [220], "greeting");
@@ -251,7 +275,7 @@ async function openSession(p: SmtpParams, deadline: number): Promise<Conn> {
     } else {
       throw new SmtpProtocolError("server offers no supported sign-in method");
     }
-    return c;
+    return { c, exts: ehlo2.lines.map((l) => l.toUpperCase()) };
   } catch (e) {
     await closeQuietly(c);
     throw e;
@@ -259,13 +283,14 @@ async function openSession(p: SmtpParams, deadline: number): Promise<Conn> {
 }
 
 async function closeQuietly(c: Conn): Promise<void> {
+  const soon = Date.now() + 3000;
   try {
-    await c.writer.close();
+    await within(c.writer.close(), soon, "closing");
   } catch {
     /* ignore */
   }
   try {
-    await c.sock.close();
+    await within(Promise.resolve(c.sock.close()), soon, "closing");
   } catch {
     /* ignore */
   }
@@ -273,7 +298,7 @@ async function closeQuietly(c: Conn): Promise<void> {
 
 async function quit(c: Conn): Promise<void> {
   try {
-    await c.writer.write(enc.encode("QUIT\r\n"));
+    await within(c.writer.write(enc.encode("QUIT\r\n")), Date.now() + 3000, "quitting");
     await c.reader.reply(Date.now() + 3000);
   } catch {
     /* ignore */
@@ -291,7 +316,7 @@ function describe(e: unknown): string {
 /** Connect and sign in only, to check the settings. */
 export async function verify(p: SmtpParams): Promise<{ ok: boolean; detail: string }> {
   try {
-    const c = await openSession(p, Date.now() + p.setupTimeoutMs);
+    const { c } = await openSession(p, Date.now() + p.setupTimeoutMs);
     await quit(c);
     return { ok: true, detail: "signed in to the SMTP server" };
   } catch (e) {
@@ -309,22 +334,27 @@ export async function send(
   mailFrom: string,
   rcptTo: string[],
   data: Uint8Array,
+  opts: { eightBit?: boolean } = {},
 ): Promise<SmtpResult> {
+  const started = Date.now();
+  const maxBeforeDot = p.maxBeforeDotMs ?? 120_000;
   let stage: Stage = "received";
   let terminatorAttempted = false;
   let c: Conn | null = null;
   const setStage = async (s: Stage) => {
-    if (p.onStage) await p.onStage(s);
+    if (p.onStage) await within(p.onStage(s), Date.now() + 5000, "recording progress");
     stage = s;
   };
   try {
     const bad = checkDataPayload(data);
     if (bad) return { outcome: "not_sent", stage, smtpCode: null, detail: bad };
     const deadline = Date.now() + p.setupTimeoutMs;
-    c = await openSession(p, deadline);
+    const session = await openSession(p, deadline);
+    c = session.c;
     await setStage("connected");
     await setStage("authed");
-    expect(await cmd(c, `MAIL FROM:<${mailFrom}>`, deadline), [250], "sender");
+    const body8 = opts.eightBit && session.exts.some((l) => /^8BITMIME\b/.test(l)) ? " BODY=8BITMIME" : "";
+    expect(await cmd(c, `MAIL FROM:<${mailFrom}>${body8}`, deadline), [250], "sender");
     for (const r of rcptTo) {
       const rr = await cmd(c, `RCPT TO:<${r}>`, deadline);
       if (rr.code !== 250 && rr.code !== 251) {
@@ -339,24 +369,29 @@ export async function send(
           outcome: "not_sent",
           stage,
           smtpCode: rr.code,
-          detail: `recipient ${r} refused, so nothing was sent: ${summarize(rr)}`,
+          detail: `a recipient was refused (${rr.code}), so nothing was sent`,
         };
       }
     }
     expect(await cmd(c, "DATA", deadline), [354], "DATA");
     await setStage("data_started");
-    await c.writer.write(data);
+    await within(c.writer.write(data), Date.now() + (p.dataTimeoutMs ?? 60_000), "sending the message");
     // Record the attempt before the dot leaves, so a crash after this point
     // is reported as unknown rather than not_sent.
     await setStage("terminator_attempted");
+    if (Date.now() - started > maxBeforeDot) {
+      throw new SmtpProtocolError("took too long before the end of the message; stopped without sending");
+    }
     terminatorAttempted = true;
-    await c.writer.write(enc.encode(".\r\n"));
+    await within(c.writer.write(enc.encode(".\r\n")), Date.now() + 10_000, "ending the message");
     const fin = await c.reader.reply(Date.now() + p.finalTimeoutMs);
     stage = "final_reply";
-    if (p.onStage) await p.onStage("final_reply").catch(() => {});
     const conn = c;
     c = null;
-    await quit(conn);
+    // Report first; say goodbye in the background so a slow close can't
+    // turn a delivered message into an unknown one.
+    const bye = quit(conn);
+    if (p.background) p.background(bye);
     if (fin.code === 250) {
       return { outcome: "sent", stage, smtpCode: 250, detail: summarize(fin) };
     }

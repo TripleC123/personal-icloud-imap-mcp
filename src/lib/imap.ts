@@ -632,8 +632,8 @@ export async function saveToNamedFolder(
       const all = await client.list();
       let path = all.find((f) => f.name === name || f.path === name)?.path;
       if (!path) {
-        await client.mailboxCreate(name);
-        path = name;
+        const created = await client.mailboxCreate(name);
+        path = created?.path ?? name;
       }
       await client.append(path, rawMime, flags);
       return { ok: true, folder: path };

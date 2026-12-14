@@ -27,6 +27,11 @@ export type BeginResult =
   | { ok: false; reason: "duplicate"; record: SendRecord }
   | { ok: false; reason: "cap"; detail: string };
 
+/** Keep addresses out of the stored log. */
+function scrub(detail: string): string {
+  return detail.replace(/[^\s<>,;:"()]+@[^\s<>,;:"()]+/g, "<address>").slice(0, 200);
+}
+
 function today(): string {
   return new Date().toISOString().slice(0, 10);
 }
@@ -160,10 +165,31 @@ export class SendLog extends DurableObject {
       outcome,
       stage,
       smtpCode,
-      detail.slice(0, 300),
+      scrub(detail),
       Date.now(),
       requestId,
     );
+  }
+
+  /**
+   * Read a record; if there is none, write a not_sent tombstone so a send
+   * with this id that arrives later is refused as a duplicate. This makes
+   * "not found" a final answer the app can act on.
+   */
+  async seal(requestId: string): Promise<SendRecord> {
+    this.init();
+    const existing = this.get(requestId);
+    if (existing) return existing;
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO sends (request_id, created_at, updated_at, stage, outcome, detail, rcpt_count)
+       VALUES (?, ?, ?, 'received', 'not_sent', 'the relay never started this send', 0)`,
+      requestId,
+      now,
+      now,
+    );
+    await this.trim();
+    return this.get(requestId)!;
   }
 
   get(requestId: string): SendRecord | null {

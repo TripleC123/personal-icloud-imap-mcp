@@ -118,7 +118,8 @@ test("happy path sends", async () => {
   const stages: Stage[] = [];
   const r = await send(params(srv.open, stages), "u@icloud.com", ["a@b.com", "c@d.com"], MSG);
   assert.equal(r.outcome, "sent");
-  assert.deepEqual(stages, ["connected", "authed", "data_started", "terminator_attempted", "final_reply"]);
+  assert.deepEqual(stages, ["connected", "authed", "data_started", "terminator_attempted"]);
+  assert.equal(r.stage, "final_reply");
   assert.ok(srv.log.includes("STARTTLS"));
   assert.equal(srv.log.filter((l) => l.startsWith("EHLO")).length, 2);
   assert.ok(srv.log.includes("RCPT TO:<c@d.com>"));
@@ -200,6 +201,35 @@ test("split multiline replies are read whole", async () => {
   const srv = fakeServer(okHandler({ ".": "250-part one\r\n250 part two\r\n" }));
   const r = await send(params(srv.open), "u@icloud.com", ["a@b.com"], MSG);
   assert.equal(r.outcome, "sent");
+});
+
+test("8BITMIME is requested only for 8-bit bodies", async () => {
+  const srv = fakeServer(okHandler());
+  await send(params(srv.open), "u@icloud.com", ["a@b.com"], MSG, { eightBit: true });
+  assert.ok(srv.log.includes("MAIL FROM:<u@icloud.com> BODY=8BITMIME"));
+  const srv2 = fakeServer(okHandler());
+  await send(params(srv2.open), "u@icloud.com", ["a@b.com"], MSG);
+  assert.ok(srv2.log.includes("MAIL FROM:<u@icloud.com>"));
+});
+
+test("too slow before the dot stops without sending", async () => {
+  const srv = fakeServer(okHandler());
+  const r = await send(
+    params(srv.open, undefined, { maxBeforeDotMs: 0, onStage: async () => { await new Promise((x) => setTimeout(x, 5)); } }),
+    "u@icloud.com", ["a@b.com"], MSG,
+  );
+  assert.equal(r.outcome, "not_sent");
+  assert.ok(!srv.log.some((l) => l.startsWith("DATA(")));
+});
+
+test("a hanging QUIT does not delay a sent result", async () => {
+  const srv = fakeServer(okHandler({ QUIT: "hang" }));
+  let bg: Promise<unknown> | undefined;
+  const t = Date.now();
+  const r = await send(params(srv.open, undefined, { background: (p) => { bg = p; } }), "u@icloud.com", ["a@b.com"], MSG);
+  assert.equal(r.outcome, "sent");
+  assert.ok(Date.now() - t < 1000);
+  await bg;
 });
 
 test("verify signs in", async () => {

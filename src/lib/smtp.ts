@@ -434,6 +434,9 @@ export async function sendMail(
     );
   }
 
+  if (!relay) return sendDirect(acc, input, built);
+
+  // Duplicate guard, relay sends only (direct SMTP behaves as before).
   const fp = fingerprint({
     account: `${acc.email}|${acc.smtpHost}`,
     recipients: built.envelope.to,
@@ -448,9 +451,7 @@ export async function sendMail(
   claim(fp, input.confirmResend === true);
   let outcome: "sent" | "not_sent" | "unknown" = "not_sent";
   try {
-    const result = relay
-      ? await sendThroughRelay(acc, input, built, relay)
-      : await sendDirect(acc, input, built);
+    const result = await sendThroughRelay(acc, input, built, relay);
     outcome = "sent";
     return result;
   } catch (e) {

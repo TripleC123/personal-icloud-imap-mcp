@@ -24,7 +24,8 @@ export interface RelayResult {
 export const MAX_MESSAGE_BYTES = 20 * 1024 * 1024;
 const SEND_TIMEOUT_MS = 80_000;
 const STATUS_TIMEOUT_MS = 10_000;
-const STATUS_TRIES = 4;
+// Poll for about 45 s: long enough for a slow send that is still finishing.
+const STATUS_TRIES = 10;
 const STATUS_GAP_MS = 5_000;
 
 /**
@@ -119,7 +120,10 @@ interface WireResult {
 }
 
 function fromWire(requestId: string, status: number, body: WireResult): RelayResult | null {
-  const detail = (body.detail ?? body.error ?? `relay answered HTTP ${status}`).slice(0, 300);
+  let detail = (body.detail ?? body.error ?? `relay answered HTTP ${status}`).slice(0, 300);
+  if (/may send from/.test(detail)) {
+    detail += " (the account's email address in this app must be the iCloud address the relay was set up with)";
+  }
   if (body.outcome === "sent" || body.outcome === "not_sent" || body.outcome === "unknown") {
     return { outcome: body.outcome, requestId, smtpCode: body.smtpCode ?? null, detail };
   }
@@ -175,6 +179,7 @@ export async function sendViaRelay(
         "x-relay-request-id": requestId,
         "x-relay-mail-from": input.mailFrom,
         "x-relay-rcpt-to": input.rcptTo.join(","),
+        "x-relay-8bit": input.data.some((b) => b > 0x7f) ? "1" : "0",
       },
       body: new Uint8Array(input.data),
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),

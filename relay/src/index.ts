@@ -1,7 +1,7 @@
 import { connect } from "cloudflare:sockets";
 import { SendLog, type Caps, type SendRecord } from "./log";
 import { checkFrom, isAddress, parseRcpts } from "./envelope";
-import { send, verify, type SmtpParams, type SocketLike } from "./smtp";
+import { checkDataPayload, send, verify, type SmtpParams, type SocketLike } from "./smtp";
 
 export { SendLog };
 
@@ -23,8 +23,14 @@ const MAX_BYTES = 21 * 1024 * 1024;
 const MAX_RCPTS = 100;
 const SETUP_TIMEOUT_MS = 25_000;
 const FINAL_TIMEOUT_MS = 45_000;
-/** A record with no outcome that has not moved for this long is settled. */
-const STALE_MS = 3 * 60 * 1000;
+/** The relay never writes the end of a message later than this after starting. */
+const MAX_BEFORE_DOT_MS = 120_000;
+/**
+ * A record with no outcome that has not moved for this long is settled.
+ * Kept well above MAX_BEFORE_DOT_MS so a still-running send can't be
+ * misread as not sent.
+ */
+const STALE_MS = 4 * 60 * 1000;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -70,6 +76,8 @@ function smtpParams(env: Env, ehloName: string): SmtpParams {
     pass: env.SMTP_PASS!,
     setupTimeoutMs: SETUP_TIMEOUT_MS,
     finalTimeoutMs: FINAL_TIMEOUT_MS,
+    dataTimeoutMs: 60_000,
+    maxBeforeDotMs: MAX_BEFORE_DOT_MS,
     open: () =>
       connect({ hostname: host, port }, { secureTransport: "starttls", allowHalfOpen: false }) as unknown as SocketLike,
   };
@@ -119,6 +127,8 @@ async function handleSend(req: Request, env: Env, ctx: ExecutionContext): Promis
   }
   const fromErr = checkFrom(data, env.SMTP_FROM!);
   if (fromErr) return json({ requestId, outcome: "not_sent", detail: fromErr }, 403);
+  const payloadErr = checkDataPayload(data);
+  if (payloadErr) return json({ requestId, outcome: "not_sent", detail: payloadErr }, 400);
 
   const log = env.SEND_LOG.get(env.SEND_LOG.idFromName("global"));
   const begun = await log.begin(requestId, rcpts.length, caps(env));
@@ -129,10 +139,12 @@ async function handleSend(req: Request, env: Env, ctx: ExecutionContext): Promis
 
   const params = smtpParams(env, new URL(req.url).hostname);
   params.onStage = (s) => log.stage(requestId, s);
+  params.background = (p) => ctx.waitUntil(p);
+  const eightBit = req.headers.get("x-relay-8bit") === "1";
   // waitUntil keeps the transaction (and its log entry) going if the caller
   // hangs up mid-send.
   const work = (async () => {
-    const r = await send(params, mailFrom, rcpts, data);
+    const r = await send(params, mailFrom, rcpts, data, { eightBit });
     try {
       await log.finish(requestId, r.outcome, r.stage, r.smtpCode, r.detail);
     } catch (e) {
@@ -158,9 +170,7 @@ async function handleVerify(req: Request, env: Env): Promise<Response> {
 async function handleStatus(id: string, env: Env): Promise<Response> {
   if (!REQ_ID.test(id)) return json({ outcome: "not_found" }, 400);
   const log = env.SEND_LOG.get(env.SEND_LOG.idFromName("global"));
-  const r = await log.get(id);
-  if (!r) return json({ requestId: id, outcome: "not_found" }, 404);
-  return json(view(r));
+  return json(view(await log.seal(id)));
 }
 
 export default {

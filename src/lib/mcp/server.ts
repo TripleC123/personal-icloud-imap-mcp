@@ -425,6 +425,9 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           references,
           attachments: toOutgoing(args.attachments),
         });
+        if (!result.ok) {
+          return errorResult(new Error(`Draft not saved: ${result.error ?? "the Drafts folder could not be written"}`));
+        }
         return jsonResult(result);
       } catch (e) {
         return errorResult(e);
