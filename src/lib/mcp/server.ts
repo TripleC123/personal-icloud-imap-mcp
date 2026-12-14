@@ -27,6 +27,7 @@ import {
 import type { OutgoingAttachment } from "@/lib/smtp";
 import { escapeHtml, sanitizeSignatureHtml, saveDraft, sendMail } from "@/lib/smtp";
 import { relayConfig } from "@/lib/relay";
+import { configuredFeeds, displayTz, findFeed, listFeedEvents } from "@/lib/ics-feed";
 import { disallowedForwardRecipients } from "@/lib/forwardAllowlist";
 import { signAttachmentToken } from "@/lib/auth/attachmentToken";
 import { appBaseUrl } from "@/lib/auth/oauth";
@@ -121,7 +122,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       capabilities: { tools: {} },
       instructions:
-        "This server gives access to the current user's registered IMAP email accounts AND their CalDAV calendar accounts.\n\nEMAIL — Call list_accounts first to discover email account IDs; the response carries each account's `writingStyleInstructions`, a pre-rendered directive you MUST follow verbatim when drafting via send_message, reply_message or forward_message (it covers language, tone, formality, greeting, sign-off, length, emoji policy and custom user rules). IMAP folders are identified by their path; messages by their UID.\n\nCALENDAR — Call list_calendar_accounts to discover calendar account IDs (independent of email accounts), then list_calendars to find calendar collection URLs. Events use ETag-based optimistic concurrency: keep the `etag` returned by list_events / get_event and pass it to update_event / delete_event — a stale etag returns 412 Precondition Failed and you should re-fetch.\n\nTIMEZONES — Every event response carries `start`/`end` (UTC ISO), `startLocal`/`endLocal` (wall-clock when a TZID is set) and `tz` (IANA name, e.g. \"Europe/Paris\", or null when stored as UTC). When creating/updating events, pass `tz` to anchor the event to a real timezone — recurring events then survive DST correctly. For `start`/`end`, pass either a floating local time like \"2026-05-01T10:00:00\" interpreted in the given `tz`, or a zoned/UTC ISO (\"…Z\" / \"…+02:00\") which will be converted to the tz local time. Omit `tz` to store the event in UTC. Recurring events return their raw RRULE; pass expand_recurring=true on list_events to expand individual occurrences within the requested time range.",
+        "This server gives access to the current user's registered IMAP email accounts AND their CalDAV calendar accounts.\n\nEMAIL — Call list_accounts first to discover email account IDs; the response carries each account's `writingStyleInstructions`, a pre-rendered directive you MUST follow verbatim when drafting via send_message, reply_message or forward_message (it covers language, tone, formality, greeting, sign-off, length, emoji policy and custom user rules). IMAP folders are identified by their path; messages by their UID.\n\nCALENDAR — Call list_calendar_accounts to discover calendar account IDs (independent of email accounts), then list_calendars to find calendar collection URLs. Events use ETag-based optimistic concurrency: keep the `etag` returned by list_events / get_event and pass it to update_event / delete_event — a stale etag returns 412 Precondition Failed and you should re-fetch.\n\nTIMEZONES — Every event response carries `start`/`end` (UTC ISO), `startLocal`/`endLocal` (wall-clock when a TZID is set) and `tz` (IANA name, e.g. \"Europe/Paris\", or null when stored as UTC). When creating/updating events, pass `tz` to anchor the event to a real timezone — recurring events then survive DST correctly. For `start`/`end`, pass either a floating local time like \"2026-05-01T10:00:00\" interpreted in the given `tz`, or a zoned/UTC ISO (\"…Z\" / \"…+02:00\") which will be converted to the tz local time. Omit `tz` to store the event in UTC. Recurring events return their raw RRULE; pass expand_recurring=true on list_events to expand individual occurrences within the requested time range.\n\nSUBSCRIBED CALENDARS — Subscribed (read-only feed) calendars, such as a work schedule, are not part of CalDAV accounts. Call list_subscribed_calendars, then list_subscribed_events for a time window.",
     },
   );
 
@@ -1301,6 +1302,74 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         const acc = await requireCalendarAccount(ctx.userId, account_id);
         const result = await deleteEvent(acc, event_url, etag);
         return jsonResult(result);
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  // Subscribed calendars (iCalendar feeds). Read-only, configured by the
+  // server owner in ICS_FEEDS. Feed addresses are never returned.
+  server.registerTool(
+    "list_subscribed_calendars",
+    {
+      title: "List subscribed calendars",
+      description:
+        "List the subscribed calendars (read-only iCalendar feeds, such as a work schedule) that this server reads. CalDAV accounts like iCloud do not include subscribed calendars, so use list_subscribed_events for these.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const feeds = configuredFeeds();
+        return jsonResult({
+          subscribed_calendars: feeds.map((f) => ({ name: f.name, read_only: true })),
+          display_timezone: displayTz(),
+        });
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_subscribed_events",
+    {
+      title: "List subscribed calendar events",
+      description:
+        "List events from subscribed calendars over a time window, read live from each feed (cached for one minute). Recurring events are expanded into occurrences, and cancelled ones are left out. Each occurrence has `start`/`end` in UTC (YYYY-MM-DD for all-day, end exclusive) and `startLocal`/`endLocal` wall-clock in `displayTz`. Omit `calendar` to read every subscribed calendar.",
+      inputSchema: {
+        calendar: z
+          .string()
+          .optional()
+          .describe("Name from list_subscribed_calendars. Omit for all."),
+        time_min: z.string().describe("ISO 8601 datetime, lower bound (inclusive)"),
+        time_max: z.string().describe("ISO 8601 datetime, upper bound (exclusive)"),
+      },
+    },
+    async ({ calendar, time_min, time_max }) => {
+      try {
+        const tMin = parseDate(time_min);
+        const tMax = parseDate(time_max);
+        if (!tMin || !tMax) throw new Error("time_min and time_max are required");
+        if (tMax <= tMin) throw new Error("time_max must be after time_min");
+        if (tMax.getTime() - tMin.getTime() > 400 * 86400_000) {
+          throw new Error("the window can be at most 400 days");
+        }
+        let feeds = configuredFeeds();
+        if (feeds.length === 0) {
+          throw new Error("No subscribed calendars are set up. The server owner adds them in the ICS_FEEDS variable.");
+        }
+        if (calendar) {
+          const f = findFeed(calendar);
+          if (!f) {
+            throw new Error(
+              `No subscribed calendar named "${calendar}". Known: ${feeds.map((x) => x.name).join(", ")}`,
+            );
+          }
+          feeds = [f];
+        }
+        const r = await listFeedEvents(feeds, tMin, tMax);
+        return jsonResult(r);
       } catch (e) {
         return errorResult(e);
       }
