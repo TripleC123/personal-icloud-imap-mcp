@@ -3,7 +3,7 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import DOMPurify from "isomorphic-dompurify";
 import { decrypt } from "@/lib/crypto";
 import type { MailAccount } from "@/lib/db/schema";
-import { saveToSentFolder, type AccountLike } from "@/lib/imap";
+import { saveToDraftsFolder, saveToSentFolder, type AccountLike } from "@/lib/imap";
 
 export type SmtpAccountLike = Pick<
   MailAccount,
@@ -161,45 +161,73 @@ function buildRawMime(
   });
 }
 
+function buildMailOptions(
+  acc: SmtpAccountLike,
+  input: SendMailInput,
+): nodemailer.SendMailOptions {
+  const { text, html } = appendSignature(acc, input);
+  return {
+    from: buildFromAddress(acc),
+    to: input.to.join(", "),
+    cc: input.cc?.join(", "),
+    bcc: input.bcc?.join(", "),
+    subject: input.subject,
+    text,
+    html,
+    inReplyTo: input.inReplyTo,
+    references: input.references?.join(" "),
+    attachments: input.attachments?.map((a) => {
+      const content = a.content ?? Buffer.from(a.contentBase64, "base64");
+      return {
+        filename: a.filename,
+        content,
+        contentType: a.contentType,
+        cid: a.contentId,
+        contentDisposition: a.isInline ? "inline" : "attachment",
+        // RFC 2046 §5.2.1: message/* parts must not be base64/QP-encoded,
+        // which is nodemailer's default for attachments. The typings lack
+        // "8bit", so it goes through the header instead.
+        ...(a.contentType && /^message\//i.test(a.contentType)
+          ? {
+              contentTransferEncoding: false as const,
+              headers: {
+                "Content-Transfer-Encoding": content.some((b) => b > 0x7f) ? "8bit" : "7bit",
+              },
+            }
+          : {}),
+      };
+    }),
+  };
+}
+
+export interface SaveDraftResult {
+  ok: boolean;
+  folder?: string | null;
+  messageId: string;
+  error?: string;
+}
+
+/**
+ * Compose a message and store it in the account's Drafts folder over IMAP.
+ * Nothing goes out over SMTP; the user opens the draft in their mail app and
+ * sends it themselves. Works on hosts that block outbound SMTP.
+ */
+export async function saveDraft(
+  acc: SmtpAccountLike,
+  input: SendMailInput,
+): Promise<SaveDraftResult> {
+  const { raw, messageId } = await buildRawMime(buildMailOptions(acc, input));
+  const r = await saveToDraftsFolder(acc, raw);
+  return { ok: r.ok, folder: r.folder, messageId, error: r.error };
+}
+
 export async function sendMail(
   acc: SmtpAccountLike,
   input: SendMailInput,
 ): Promise<SendMailResult> {
   const transport = buildTransport(acc);
   try {
-    const { text, html } = appendSignature(acc, input);
-    const mailOptions: nodemailer.SendMailOptions = {
-      from: buildFromAddress(acc),
-      to: input.to.join(", "),
-      cc: input.cc?.join(", "),
-      bcc: input.bcc?.join(", "),
-      subject: input.subject,
-      text,
-      html,
-      inReplyTo: input.inReplyTo,
-      references: input.references?.join(" "),
-      attachments: input.attachments?.map((a) => {
-        const content = a.content ?? Buffer.from(a.contentBase64, "base64");
-        return {
-          filename: a.filename,
-          content,
-          contentType: a.contentType,
-          cid: a.contentId,
-          contentDisposition: a.isInline ? "inline" : "attachment",
-          // RFC 2046 §5.2.1: message/* parts must not be base64/QP-encoded,
-          // which is nodemailer's default for attachments. The typings lack
-          // "8bit", so it goes through the header instead.
-          ...(a.contentType && /^message\//i.test(a.contentType)
-            ? {
-                contentTransferEncoding: false as const,
-                headers: {
-                  "Content-Transfer-Encoding": content.some((b) => b > 0x7f) ? "8bit" : "7bit",
-                },
-              }
-            : {}),
-        };
-      }),
-    };
+    const mailOptions = buildMailOptions(acc, input);
 
     // Compose the raw MIME once so we can both feed it to SMTP and APPEND
     // the exact same bytes to IMAP — guarantees the Sent copy matches what

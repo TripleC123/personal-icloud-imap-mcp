@@ -592,6 +592,27 @@ export async function saveToSentFolder(
   }
 }
 
+async function findDraftsFolder(client: ImapFlow): Promise<string | null> {
+  const all = await client.list();
+  const byUse = all.find((f) => f.specialUse === "\\Drafts");
+  if (byUse) return byUse.path;
+  const byName = all.find((f) => /^(drafts?|brouillons|entw[uü]rfe|bozze|borradores)$/i.test(f.name));
+  return byName?.path ?? null;
+}
+
+/** Append a composed message to the Drafts folder, flagged as a draft. */
+export async function saveToDraftsFolder(
+  acc: AccountLike,
+  rawMime: Buffer,
+): Promise<SaveSentResult> {
+  return withImap(acc, async (client) => {
+    const drafts = await findDraftsFolder(client);
+    if (!drafts) return { ok: false, folder: null, error: "no Drafts folder detected" };
+    await client.append(drafts, rawMime, ["\\Draft", "\\Seen"]);
+    return { ok: true, folder: drafts };
+  });
+}
+
 async function findTrashFolder(client: ImapFlow): Promise<string | null> {
   const all = await client.list();
   const byUse = all.find((f) => f.specialUse === "\\Trash");

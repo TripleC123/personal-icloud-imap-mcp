@@ -25,7 +25,7 @@ import {
   setMessageFlags,
 } from "@/lib/imap";
 import type { OutgoingAttachment } from "@/lib/smtp";
-import { escapeHtml, sanitizeSignatureHtml, sendMail } from "@/lib/smtp";
+import { escapeHtml, sanitizeSignatureHtml, saveDraft, sendMail } from "@/lib/smtp";
 import { disallowedForwardRecipients } from "@/lib/forwardAllowlist";
 import { signAttachmentToken } from "@/lib/auth/attachmentToken";
 import { appBaseUrl } from "@/lib/auth/oauth";
@@ -294,6 +294,100 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           text: args.body_text,
           html: args.body_html,
           includeSignature: args.include_signature,
+          attachments: toOutgoing(args.attachments),
+        });
+        return jsonResult(result);
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "save_draft",
+    {
+      title: "Save draft",
+      description:
+        "Compose an email and save it to the account's Drafts folder over IMAP. Nothing is sent: the user opens the draft in their mail app, reviews it and sends it. Use this instead of send_message or reply_message when the host blocks outgoing SMTP. To draft a reply, pass reply_to_folder and reply_to_uid: the subject, threading headers and (when `to` is empty) the recipient are taken from the original. Follow the account's `writingStyleInstructions` from list_accounts when drafting the body.",
+      inputSchema: {
+        account_id: z.string().uuid(),
+        to: z.array(z.string().email()).default([]),
+        cc: z.array(z.string().email()).optional(),
+        bcc: z.array(z.string().email()).optional(),
+        subject: z.string().optional(),
+        body_text: z.string().optional(),
+        body_html: z.string().optional(),
+        include_signature: z.boolean().default(true),
+        attachments: z.array(attachmentSchema).optional(),
+        reply_to_folder: z.string().optional(),
+        reply_to_uid: z.number().int().positive().optional(),
+        reply_all: z.boolean().default(false),
+        quote_original: z.boolean().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        if (!args.body_text && !args.body_html) {
+          return errorResult(new Error("body_text or body_html required"));
+        }
+        if ((args.reply_to_folder == null) !== (args.reply_to_uid == null)) {
+          return errorResult(new Error("reply_to_folder and reply_to_uid go together"));
+        }
+        const acc = await requireAccount(ctx.userId, args.account_id);
+
+        let to = args.to;
+        let cc = args.cc;
+        let subject = args.subject ?? "";
+        let bodyText = args.body_text;
+        let bodyHtml = args.body_html;
+        let inReplyTo: string | undefined;
+        let references: string[] | undefined;
+
+        if (args.reply_to_folder && args.reply_to_uid) {
+          const original = await getMessage(acc, args.reply_to_folder, args.reply_to_uid);
+          if (!original) return errorResult(new Error("original message not found"));
+          if (to.length === 0 && original.from) {
+            to = [extractAddress(original.from)].filter(Boolean) as string[];
+          }
+          if (!cc && args.reply_all) {
+            cc = original.cc.map(extractAddress).filter(Boolean) as string[];
+          }
+          if (!args.subject) {
+            subject = original.subject
+              ? original.subject.toLowerCase().startsWith("re:")
+                ? original.subject
+                : `Re: ${original.subject}`
+              : "Re:";
+          }
+          const refs = [...original.references];
+          if (original.messageId) refs.push(original.messageId);
+          references = refs.filter(Boolean);
+          inReplyTo = original.messageId ?? undefined;
+          if (args.quote_original) {
+            const quoteHeader = `\n\nOn ${original.date ?? ""}, ${original.from ?? ""} wrote:\n`;
+            if (bodyText && original.text) {
+              const quoted = original.text
+                .split("\n")
+                .map((l) => `> ${l}`)
+                .join("\n");
+              bodyText = `${bodyText}${quoteHeader}${quoted}`;
+            }
+            if (bodyHtml && original.html) {
+              bodyHtml = `${bodyHtml}<blockquote style="border-left:2px solid #ccc;padding-left:8px;margin-left:0">${original.html}</blockquote>`;
+            }
+          }
+        }
+
+        const result = await saveDraft(acc, {
+          to,
+          cc,
+          bcc: args.bcc,
+          subject,
+          text: bodyText,
+          html: bodyHtml,
+          includeSignature: args.include_signature,
+          inReplyTo,
+          references,
           attachments: toOutgoing(args.attachments),
         });
         return jsonResult(result);
