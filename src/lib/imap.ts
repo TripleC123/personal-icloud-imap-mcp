@@ -26,6 +26,10 @@ export async function withImap<T>(
   fn: (client: ImapFlow) => Promise<T>,
 ): Promise<T> {
   const client = buildClient(acc);
+  // Without a listener, a late socket timeout crashes the process.
+  client.on("error", (err: unknown) => {
+    console.error("IMAP client error:", err);
+  });
   await client.connect();
   try {
     return await fn(client);
