@@ -41,8 +41,11 @@ function hideQueryParameters() {
     try {
       return await original.call(this, sql, params, run);
     } catch (e) {
-      if (e instanceof DrizzleQueryError) throw e.cause ?? new Error("database query failed");
-      throw e;
+      if (!(e instanceof DrizzleQueryError)) throw e;
+      const cause = e.cause ?? new Error("database query failed");
+      // Postgres quotes the row's values in these.
+      for (const k of ["detail", "where", "internalQuery"]) delete (cause as unknown as Record<string, unknown>)[k];
+      throw cause;
     }
   };
   wrapped.hidesParameters = true;

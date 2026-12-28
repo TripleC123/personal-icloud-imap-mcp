@@ -5,7 +5,7 @@ registerHooks({
     if (spec.startsWith("@/")) {
       return next(new URL(`../src/${spec.slice(2)}.ts`, import.meta.url).href, ctx);
     }
-    if (/^\.\.?\/[\w/-]+$/.test(spec) && ctx.parentURL?.includes("/src/")) {
+    if (/^\.\.?\/[\w/-]+$/.test(spec) && /^(?!.*\/node_modules\/).*\/src\//.test(ctx.parentURL)) {
       return next(`${spec}.ts`, ctx);
     }
     return next(spec, ctx);

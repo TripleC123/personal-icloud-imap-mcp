@@ -251,12 +251,21 @@ export interface ThreadFetchResult {
   threadId?: string | null;
   messages: ThreadMessage[];
   truncated: boolean;
-  /** Folders left out because the search ran out of time. */
+  /** Folders left out: the search ran out of time, or the server refused it. */
   foldersNotSearched: string[];
 }
 
 /** Stop starting new folder searches after this long, so the caller gets an answer. */
 const THREAD_SEARCH_MS = 60_000;
+
+/**
+ * The complete <ids> in raw header values. Header search matches any part of a
+ * header, so a bare "@" from a crafted mail would pull in unrelated mail.
+ */
+export function messageIds(...raw: Array<string | null | undefined>): string[] {
+  // eslint-disable-next-line no-control-regex
+  return raw.flatMap((v) => v?.match(/<[^<>\x00-\x1f\x7f]{1,500}>/g) ?? []);
+}
 
 export async function getThread(
   acc: AccountLike,
@@ -320,8 +329,8 @@ export async function getThread(
     const deadline = Date.now() + THREAD_SEARCH_MS;
     const foldersNotSearched = new Set<string>();
 
-    /** Returns the UIDs found, after adding them to `collected`. */
-    async function searchIn(f: string, query: SearchObject): Promise<number[]> {
+    /** Adds the UIDs found to `collected` and returns them, or null if the search was refused. */
+    async function searchIn(f: string, query: SearchObject): Promise<number[] | null> {
       if (Date.now() > deadline) {
         foldersNotSearched.add(f);
         return [];
@@ -330,11 +339,13 @@ export async function getThread(
       try {
         lock = await client.getMailboxLock(f);
         if (client.mailbox && client.mailbox.exists === 0) return [];
-        const uids = (await client.search(query, { uid: true })) || [];
+        const uids = await client.search(query, { uid: true });
+        if (!uids) return null;
         for (const u of uids) collected.set(keyFor(f, u), { folder: f, uid: u });
         return uids;
       } catch {
-        /* folder not accessible / search unsupported — skip silently */
+        /* folder not accessible — carry on with the others */
+        foldersNotSearched.add(f);
         return [];
       } finally {
         lock?.release();
@@ -350,15 +361,16 @@ export async function getThread(
 
     // 2b) References-chain fallback — also runs alongside Gmail to catch edge
     //     cases where a message in the thread sits in a non-indexed label.
-    const seedIds = new Set<string>();
-    if (anchorEnv.envelope?.messageId) seedIds.add(anchorEnv.envelope.messageId);
-    if (anchorEnv.envelope?.inReplyTo) seedIds.add(anchorEnv.envelope.inReplyTo);
+    const [ownId] = messageIds(anchorEnv.envelope?.messageId);
+    const [parentId] = messageIds(anchorEnv.envelope?.inReplyTo);
     // Every later message cites the first one, so a long chain needs only its ends.
-    const refs = anchorReferences;
-    for (const r of refs.length > 12 ? [refs[0], ...refs.slice(-11)] : refs) seedIds.add(r);
+    const refs = messageIds(...anchorReferences);
+    const seedIds = new Set(
+      [ownId, parentId, ...(refs.length > 12 ? [refs[0], ...refs.slice(-11)] : refs)].filter(Boolean),
+    );
 
-    // One search per folder covers every id. The anchor has to match its own
-    // Message-ID, so if it doesn't, the server can't combine them: ask one by one.
+    // One search per folder covers every id. If the server refuses it, or misses
+    // the anchor's own Message-ID, it can't combine them: ask one by one.
     const terms: SearchObject[] = [...seedIds].flatMap((id): SearchObject[] => [
       { header: { "message-id": id } },
       { header: { references: id } },
@@ -368,10 +380,10 @@ export async function getThread(
       for (const f of folders) {
         if (combined) {
           const uids = await searchIn(f, terms.length > 1 ? { or: terms } : terms[0]);
-          if (f !== folder || !anchorEnv.envelope?.messageId || uids.includes(uid)) continue;
+          if (uids && (f !== folder || !ownId || uids.includes(uid))) continue;
           combined = false;
         }
-        for (const t of terms) await searchIn(f, t);
+        for (const t of terms) if (!(await searchIn(f, t))) foldersNotSearched.add(f);
       }
     }
 
