@@ -739,6 +739,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           strategy: thread.strategy,
           threadId: thread.threadId,
           truncated: thread.truncated,
+          foldersNotSearched: thread.foldersNotSearched,
           count: thread.messages.length,
           messages: thread.messages.map((m) => ({
             ...m,

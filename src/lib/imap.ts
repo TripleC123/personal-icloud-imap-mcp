@@ -1,4 +1,4 @@
-import { ImapFlow, type FetchMessageObject, type ListResponse } from "imapflow";
+import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
 import { decrypt } from "@/lib/crypto";
 import type { MailAccount } from "@/lib/db/schema";
@@ -251,7 +251,12 @@ export interface ThreadFetchResult {
   threadId?: string | null;
   messages: ThreadMessage[];
   truncated: boolean;
+  /** Folders left out because the search ran out of time. */
+  foldersNotSearched: string[];
 }
+
+/** Stop starting new folder searches after this long, so the caller gets an answer. */
+const THREAD_SEARCH_MS = 60_000;
 
 export async function getThread(
   acc: AccountLike,
@@ -262,9 +267,18 @@ export async function getThread(
   const max = Math.max(1, Math.min(opts.maxMessages ?? 50, 200));
 
   return withImap(acc, async (client) => {
-    const folders = opts.crossFolder
-      ? (await client.list()).map((f) => f.path)
-      : [folder];
+    // The folders a conversation usually lives in go first, in case time runs out.
+    let folders = [folder];
+    if (opts.crossFolder) {
+      const raw = await client.list();
+      const likely = (["\\Sent", "\\Archive"] as SpecialKind[]).map(
+        (kind) => pickSpecial(raw, kind, acc.imapHost)?.path,
+      );
+      const selectable = raw.filter((f) => !f.flags?.has("\\Noselect")).map((f) => f.path);
+      folders = [...new Set([folder, "INBOX", ...likely, ...selectable])].filter(
+        (f): f is string => !!f && (f === folder || selectable.includes(f)),
+      );
+    }
 
     // 1) Anchor the thread from the target message: envelope + Gmail thread id
     //    if the server supports X-GM-EXT, + parsed References from the source.
@@ -303,27 +317,34 @@ export async function getThread(
     const keyFor = (f: string, u: number) => `${f}#${u}`;
     collected.set(keyFor(folder, uid), { folder, uid });
 
-    async function searchIn(f: string, query: Record<string, unknown>) {
-      const lock = await client.getMailboxLock(f);
+    const deadline = Date.now() + THREAD_SEARCH_MS;
+    const foldersNotSearched = new Set<string>();
+
+    /** Returns the UIDs found, after adding them to `collected`. */
+    async function searchIn(f: string, query: SearchObject): Promise<number[]> {
+      if (Date.now() > deadline) {
+        foldersNotSearched.add(f);
+        return [];
+      }
+      let lock;
       try {
-        const uids = (await client.search(query, { uid: true })) as
-          | number[]
-          | false;
-        if (Array.isArray(uids)) {
-          for (const u of uids) collected.set(keyFor(f, u), { folder: f, uid: u });
-        }
+        lock = await client.getMailboxLock(f);
+        if (client.mailbox && client.mailbox.exists === 0) return [];
+        const uids = (await client.search(query, { uid: true })) || [];
+        for (const u of uids) collected.set(keyFor(f, u), { folder: f, uid: u });
+        return uids;
       } catch {
         /* folder not accessible / search unsupported — skip silently */
+        return [];
       } finally {
-        lock.release();
+        lock?.release();
       }
     }
 
     // 2a) Gmail fast-path: let the server group by X-GM-THRID.
     if (threadId) {
       for (const f of folders) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        await searchIn(f, { threadId } as any);
+        await searchIn(f, { threadId });
       }
     }
 
@@ -332,12 +353,25 @@ export async function getThread(
     const seedIds = new Set<string>();
     if (anchorEnv.envelope?.messageId) seedIds.add(anchorEnv.envelope.messageId);
     if (anchorEnv.envelope?.inReplyTo) seedIds.add(anchorEnv.envelope.inReplyTo);
-    for (const r of anchorReferences) seedIds.add(r);
+    // Every later message cites the first one, so a long chain needs only its ends.
+    const refs = anchorReferences;
+    for (const r of refs.length > 12 ? [refs[0], ...refs.slice(-11)] : refs) seedIds.add(r);
 
-    for (const id of seedIds) {
+    // One search per folder covers every id. The anchor has to match its own
+    // Message-ID, so if it doesn't, the server can't combine them: ask one by one.
+    const terms: SearchObject[] = [...seedIds].flatMap((id): SearchObject[] => [
+      { header: { "message-id": id } },
+      { header: { references: id } },
+    ]);
+    if (terms.length) {
+      let combined = true;
       for (const f of folders) {
-        await searchIn(f, { header: ["message-id", id] });
-        await searchIn(f, { header: ["references", id] });
+        if (combined) {
+          const uids = await searchIn(f, terms.length > 1 ? { or: terms } : terms[0]);
+          if (f !== folder || !anchorEnv.envelope?.messageId || uids.includes(uid)) continue;
+          combined = false;
+        }
+        for (const t of terms) await searchIn(f, t);
       }
     }
 
@@ -410,6 +444,7 @@ export async function getThread(
       threadId,
       messages: deduped,
       truncated,
+      foldersNotSearched: [...foldersNotSearched],
     };
   });
 }
