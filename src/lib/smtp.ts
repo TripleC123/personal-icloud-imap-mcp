@@ -1,4 +1,4 @@
-import nodemailer from "nodemailer";
+import nodemailer, { type SendMailOptions } from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer";
 import DOMPurify from "isomorphic-dompurify";
 import { decrypt } from "@/lib/crypto";
@@ -174,7 +174,7 @@ interface BuiltMime {
   rawWithBcc: () => Promise<Buffer>;
 }
 
-function buildRawMime(mailOptions: nodemailer.SendMailOptions): Promise<BuiltMime> {
+function buildRawMime(mailOptions: SendMailOptions): Promise<BuiltMime> {
   return new Promise((resolve, reject) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const composer = new MailComposer(mailOptions as any);
@@ -204,7 +204,7 @@ function buildRawMime(mailOptions: nodemailer.SendMailOptions): Promise<BuiltMim
 function buildMailOptions(
   acc: SmtpAccountLike,
   input: SendMailInput,
-): nodemailer.SendMailOptions {
+): SendMailOptions {
   const { text, html } = appendSignature(acc, input);
   return {
     from: buildFromAddress(acc),
