@@ -31,6 +31,14 @@ import { configuredFeeds, displayTz, findFeed, listFeedEvents } from "@/lib/ics-
 import { disallowedForwardRecipients } from "@/lib/forwardAllowlist";
 import { signAttachmentToken } from "@/lib/auth/attachmentToken";
 import { appBaseUrl } from "@/lib/auth/oauth";
+import { toOutgoing } from "@/lib/mcp/attachments";
+import { signUploadToken, UPLOAD_LINK_TTL_SECONDS } from "@/lib/auth/uploadToken";
+import {
+  cleanFilename,
+  MAX_UPLOAD_BYTES,
+  newUploadId,
+  UPLOAD_TTL_MS,
+} from "@/lib/uploads";
 import {
   createEvent,
   deleteEvent,
@@ -60,11 +68,22 @@ function attachmentDownloadUrl(
 }
 
 const attachmentSchema = z.object({
-  filename: z.string().min(1).max(255),
+  filename: z
+    .string()
+    .min(1)
+    .max(255)
+    .optional()
+    .describe("Required with content_base64. With upload_id it defaults to the name given to create_upload_link."),
+  upload_id: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{16,64}$/)
+    .optional()
+    .describe("A file uploaded through create_upload_link. Use this for any real file. Give either upload_id or content_base64, not both."),
   content_base64: z
     .string()
     .min(1)
-    .describe("Base64-encoded file contents. Decodes to at most ~25 MB after overhead."),
+    .optional()
+    .describe("Base64-encoded file contents, only for very small files. Never type out a real file this way: use upload_id."),
   content_type: z
     .string()
     .optional()
@@ -78,17 +97,6 @@ const attachmentSchema = z.object({
     .optional()
     .describe("If true, attach with Content-Disposition: inline (use with content_id)."),
 });
-
-function toOutgoing(list: z.infer<typeof attachmentSchema>[] | undefined): OutgoingAttachment[] | undefined {
-  if (!list?.length) return undefined;
-  return list.map((a) => ({
-    filename: a.filename,
-    contentBase64: a.content_base64,
-    contentType: a.content_type,
-    contentId: a.content_id,
-    isInline: a.is_inline,
-  }));
-}
 
 function jsonResult(data: unknown) {
   return {
@@ -122,7 +130,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       capabilities: { tools: {} },
       instructions:
-        "This server gives access to the current user's registered IMAP email accounts AND their CalDAV calendar accounts.\n\nEMAIL — Call list_accounts first to discover email account IDs; the response carries each account's `writingStyleInstructions`, a pre-rendered directive you MUST follow verbatim when drafting via send_message, reply_message or forward_message (it covers language, tone, formality, greeting, sign-off, length, emoji policy and custom user rules). IMAP folders are identified by their path; messages by their UID.\n\nCALENDAR — Call list_calendar_accounts to discover calendar account IDs (independent of email accounts), then list_calendars to find calendar collection URLs. Events use ETag-based optimistic concurrency: keep the `etag` returned by list_events / get_event and pass it to update_event / delete_event — a stale etag returns 412 Precondition Failed and you should re-fetch.\n\nTIMEZONES — Every event response carries `start`/`end` (UTC ISO), `startLocal`/`endLocal` (wall-clock when a TZID is set) and `tz` (IANA name, e.g. \"Europe/Paris\", or null when stored as UTC). When creating/updating events, pass `tz` to anchor the event to a real timezone — recurring events then survive DST correctly. For `start`/`end`, pass either a floating local time like \"2026-05-01T10:00:00\" interpreted in the given `tz`, or a zoned/UTC ISO (\"…Z\" / \"…+02:00\") which will be converted to the tz local time. Omit `tz` to store the event in UTC. Recurring events return their raw RRULE; pass expand_recurring=true on list_events to expand individual occurrences within the requested time range.\n\nSUBSCRIBED CALENDARS — Subscribed (read-only feed) calendars, such as a work schedule, are not part of CalDAV accounts. Call list_subscribed_calendars, then list_subscribed_events for a time window.",
+        "This server gives access to the current user's registered IMAP email accounts AND their CalDAV calendar accounts.\n\nEMAIL — Call list_accounts first to discover email account IDs; the response carries each account's `writingStyleInstructions`, a pre-rendered directive you MUST follow verbatim when drafting via send_message, reply_message or forward_message (it covers language, tone, formality, greeting, sign-off, length, emoji policy and custom user rules). IMAP folders are identified by their path; messages by their UID.\n\nATTACHING FILES — Call create_upload_link with the file's name and SHA-256, upload the file to the returned URL (open it in a browser and use its file picker, or PUT the raw bytes), then pass the upload_id in the attachments of send_message, reply_message or save_draft. Never type a file out as base64.\n\nCALENDAR — Call list_calendar_accounts to discover calendar account IDs (independent of email accounts), then list_calendars to find calendar collection URLs. Events use ETag-based optimistic concurrency: keep the `etag` returned by list_events / get_event and pass it to update_event / delete_event — a stale etag returns 412 Precondition Failed and you should re-fetch.\n\nTIMEZONES — Every event response carries `start`/`end` (UTC ISO), `startLocal`/`endLocal` (wall-clock when a TZID is set) and `tz` (IANA name, e.g. \"Europe/Paris\", or null when stored as UTC). When creating/updating events, pass `tz` to anchor the event to a real timezone — recurring events then survive DST correctly. For `start`/`end`, pass either a floating local time like \"2026-05-01T10:00:00\" interpreted in the given `tz`, or a zoned/UTC ISO (\"…Z\" / \"…+02:00\") which will be converted to the tz local time. Omit `tz` to store the event in UTC. Recurring events return their raw RRULE; pass expand_recurring=true on list_events to expand individual occurrences within the requested time range.\n\nSUBSCRIBED CALENDARS — Subscribed (read-only feed) calendars, such as a work schedule, are not part of CalDAV accounts. Call list_subscribed_calendars, then list_subscribed_events for a time window.",
     },
   );
 
@@ -269,7 +277,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Send email",
       description:
-        "Send an email through the account's SMTP. Before drafting, call list_accounts and follow the chosen account's `writingStyleInstructions` verbatim — it encodes language, tone, greetings, length and any custom rules the user configured. The HTML signature is appended when include_signature=true. File attachments are accepted as base64. A copy of the sent message is IMAP-appended to the Sent folder for every provider except Gmail (which already saves to Sent through SMTP). When the server sends through its SMTP relay, a failed send is saved to Drafts and an unclear one to the \"Send Status Unknown\" folder; the error text says which. Never retry a send whose status is unknown without the user's say.",
+        "Send an email through the account's SMTP. Before drafting, call list_accounts and follow the chosen account's `writingStyleInstructions` verbatim — it encodes language, tone, greetings, length and any custom rules the user configured. The HTML signature is appended when include_signature=true. To attach a file, call create_upload_link, upload the file, then pass its upload_id in attachments. A copy of the sent message is IMAP-appended to the Sent folder for every provider except Gmail (which already saves to Sent through SMTP). When the server sends through its SMTP relay, a failed send is saved to Drafts and an unclear one to the \"Send Status Unknown\" folder; the error text says which. Never retry a send whose status is unknown without the user's say.",
       inputSchema: {
         account_id: z.string().uuid(),
         to: z.array(z.string().email()).min(1),
@@ -303,9 +311,55 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           text: args.body_text,
           html: args.body_html,
           includeSignature: args.include_signature,
-          attachments: toOutgoing(args.attachments),
+          attachments: toOutgoing(ctx.userId, args.attachments),
         });
         return jsonResult(result);
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_upload_link",
+    {
+      title: "Create upload link for an attachment",
+      description:
+        `Make a private, one-time link for uploading one file (at most ${MAX_UPLOAD_BYTES / 1024 / 1024} MB) so it can be attached to an email. Steps: 1. compute the file's SHA-256; 2. call this tool; 3. within ${UPLOAD_LINK_TTL_SECONDS / 60} minutes, open upload_url in a browser, choose the file and press Upload, or PUT the raw bytes (curl -T file URL); 4. pass upload_id in the attachments of send_message, reply_message or save_draft. The link only accepts a file with this exact SHA-256. The file is held in memory for ${UPLOAD_TTL_MS / 60000} minutes and never stored on disk. If the user still has to approve the email, get that first and upload after. A whole email may be at most 20 MB, which is about ${MAX_UPLOAD_BYTES / 1024 / 1024} MB of files. Treat the link as a secret: do not show it to the user or put it in a message.`,
+      inputSchema: {
+        filename: z
+          .string()
+          .min(1)
+          .max(255)
+          .describe("The name the recipient sees, with its extension, e.g. lease.pdf"),
+        sha256: z
+          .string()
+          .regex(/^[0-9a-fA-F]{64}$/)
+          .describe("The file's SHA-256, 64 hex characters (sha256sum file)"),
+        content_type: z
+          .string()
+          .max(100)
+          .regex(/^[\w.+-]+\/[\w.+-]+$/)
+          .optional()
+          .describe("MIME type. Inferred from the filename extension when omitted."),
+      },
+    },
+    async (args) => {
+      try {
+        const uploadId = newUploadId();
+        const token = signUploadToken({
+          uploadId,
+          userId: ctx.userId,
+          filename: cleanFilename(args.filename),
+          contentType: args.content_type,
+          sha256: args.sha256.toLowerCase(),
+        });
+        return jsonResult({
+          upload_id: uploadId,
+          upload_url: `${appBaseUrl()}/api/uploads/${token}`,
+          link_expires_at: new Date(Date.now() + UPLOAD_LINK_TTL_SECONDS * 1000).toISOString(),
+          max_bytes: MAX_UPLOAD_BYTES,
+        });
       } catch (e) {
         return errorResult(e);
       }
@@ -344,7 +398,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Save draft",
       description:
-        "Compose an email and save it to the account's Drafts folder over IMAP. Nothing is sent: the user opens the draft in their mail app, reviews it and sends it. Use this instead of send_message or reply_message when the host blocks outgoing SMTP. To draft a reply, pass reply_to_folder and reply_to_uid: the subject, threading headers and (when `to` is empty) the recipient are taken from the original. Follow the account's `writingStyleInstructions` from list_accounts when drafting the body.",
+        "Compose an email and save it to the account's Drafts folder over IMAP. Nothing is sent: the user opens the draft in their mail app, reviews it and sends it. Use this instead of send_message or reply_message when the host blocks outgoing SMTP. To attach a file, call create_upload_link first and pass its upload_id in attachments. To draft a reply, pass reply_to_folder and reply_to_uid: the subject, threading headers and (when `to` is empty) the recipient are taken from the original. Follow the account's `writingStyleInstructions` from list_accounts when drafting the body.",
       inputSchema: {
         account_id: z.string().uuid(),
         to: z.array(z.string().email()).default([]),
@@ -424,7 +478,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           includeSignature: args.include_signature,
           inReplyTo,
           references,
-          attachments: toOutgoing(args.attachments),
+          attachments: toOutgoing(ctx.userId, args.attachments),
         });
         if (!result.ok) {
           return errorResult(new Error(`Draft not saved: ${result.error ?? "the Drafts folder could not be written"}`));
@@ -441,7 +495,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Reply to message",
       description:
-        "Reply to an existing message (preserves In-Reply-To and References, quotes the original when quote_original=true). Follow the account's `writingStyleInstructions` from list_accounts when drafting the body. The reply is IMAP-appended to Sent (skipped on Gmail).",
+        "Reply to an existing message (preserves In-Reply-To and References, quotes the original when quote_original=true). Follow the account's `writingStyleInstructions` from list_accounts when drafting the body. To attach a file, call create_upload_link first and pass its upload_id in attachments. The reply is IMAP-appended to Sent (skipped on Gmail).",
       inputSchema: {
         account_id: z.string().uuid(),
         folder: z.string(),
@@ -509,7 +563,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           includeSignature: args.include_signature,
           inReplyTo: original.messageId ?? undefined,
           references: refs.filter(Boolean),
-          attachments: toOutgoing(args.attachments),
+          attachments: toOutgoing(ctx.userId, args.attachments),
         });
         return jsonResult(result);
       } catch (e) {

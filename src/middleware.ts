@@ -25,9 +25,11 @@ export default clerkMiddleware(async (auth, req) => {
   return NextResponse.next();
 });
 
+// /api/uploads is left out on purpose: its route checks a signed token before
+// reading anything, and Next cuts request bodies at 10 MB when middleware runs.
 export const config = {
   matcher: [
-    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
-    "/(api|trpc)(.*)",
+    "/((?!_next|api/uploads/|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
+    "/(api(?!/uploads/)|trpc)(.*)",
   ],
 };

@@ -31,7 +31,7 @@ One container, one domain, your server, your keys.
 - 📬 Unlimited IMAP/SMTP accounts per user, each with its own **HTML signature** (Tiptap editor, DOMPurify-sanitized)
 - 🗓️ Unlimited **CalDAV calendar accounts** per user — list/read/create/update/delete events and find free slots, fully timezone-aware (TZID + DST-correct recurrences)
 - 🔒 Credentials encrypted with **AES-256-GCM**; OAuth tokens stored as **SHA-256** hashes only
-- 🧰 **27 MCP tools**: 19 email tools (list/read/search/send/reply/flag/move/folder ops) + 8 calendar tools (`list_calendar_accounts`, `list_calendars`, `list_events`, `get_event`, `create_event`, `update_event`, `delete_event`, `find_free_slots`)
+- 🧰 **28 MCP tools**: 20 email tools (list/read/search/send/reply/attach/flag/move/folder ops) + 8 calendar tools (`list_calendar_accounts`, `list_calendars`, `list_events`, `get_event`, `create_event`, `update_event`, `delete_event`, `find_free_slots`)
 - 🧪 **Test connection from the list** (IMAP `NOOP` + SMTP `VERIFY`, CalDAV principal-discovery) with per-account status badges and actionable error hints
 - ⚡ **Provider presets** on account creation: Gmail, Outlook / Microsoft 365, iCloud, Yahoo, Fastmail, OVH for email — iCloud, Fastmail, Nextcloud, OVH, Baïkal/generic for calendars
 - ⚠️ **Live port/SSL consistency warnings** — catches the `wrong version number` trap before it happens
@@ -227,8 +227,9 @@ missing, install it in the container: `docker compose exec app npm i esbuild --n
 
 | Tool              | Purpose                                                                 |
 | ----------------- | ----------------------------------------------------------------------- |
-| `send_message`    | Send via the account's SMTP, appending the HTML signature and base64 attachments; the sent copy is IMAP-appended to the Sent folder (skipped on Gmail, which saves it automatically). |
+| `send_message`    | Send via the account's SMTP, appending the HTML signature and any attachments (files from `create_upload_link`, or small ones as base64); the sent copy is IMAP-appended to the Sent folder (skipped on Gmail, which saves it automatically). |
 | `reply_message`   | Reply preserving `In-Reply-To` / `References`; same Sent-folder behavior as `send_message`. |
+| `create_upload_link` | Make a one-time link for uploading a file to attach (see [Attaching files](#attaching-files)). |
 | `forward_message` | Forward a message to recipients allowed by `FORWARD_ALLOWLIST` (see [Forwarding allowlist](#forwarding-allowlist); empty = every forward refused). `mode: "inline"` (default) adds a `Fwd:` subject, the comment, the signature, a `---------- Forwarded message ----------` header block (From, Date, Subject, To, Cc) and the sanitized original body with all its attachments (inline `cid:` images included); `mode: "attachment"` attaches the original untouched as a `.eml` (`message/rfc822`). Does not mark the original as read; same Sent-folder behavior as `send_message`. |
 
 ### Flags & triage
@@ -311,6 +312,18 @@ oauth_tokens(id, access_token_hash UNIQUE, refresh_token_hash,
              client_id, user_id, access_expires_at, refresh_expires_at, revoked_at)
 ```
 
+## Attaching files
+
+An MCP client can't usefully type a PDF out as base64, so files go in over a separate one-time link:
+
+1. The client computes the file's SHA-256 and calls `create_upload_link` with it and the file name.
+2. It opens `upload_url` in a browser, chooses the file and presses Upload, or runs `curl -T file "$upload_url"`.
+3. It passes the `upload_id` in `attachments` of `send_message`, `reply_message` or `save_draft`.
+
+One file may be 14 MB. iCloud takes 20 MB per email after encoding, so 14 MB is also about the most one email can carry in total. Files wait in memory for 30 minutes; a restart or the host putting the app to sleep drops them, and the send then fails with a message that says to upload again.
+
+Tests: `node --test test/*.test.mjs` (Node 22.18 or newer)
+
 ## Forwarding allowlist
 
 `forward_message` can send the full content of a mailbox — body and attachments — to another address, so it is locked down by a server-side allowlist that only the administrator controls (an MCP client cannot change it).
@@ -338,6 +351,7 @@ Example:
 - Refresh tokens rotate on every use (old one is revoked).
 - Signatures pass through DOMPurify server-side before storage *and* before being injected into outgoing mail.
 - Attachment download URLs are HMAC-SHA256-signed (separate key derived from `MCP_MASTER_KEY`) and expire in 15 minutes. They encode `{userId, accountId, folder, uid, index, exp}` — tampering is rejected in constant time, expired tokens are refused. Files are never written to disk on the MCP server; each request streams directly from IMAP and is garbage-collected after the response.
+- Upload links (`/api/uploads/<token>`) are signed with their own key derived from `MCP_MASTER_KEY`, expire in 10 minutes and work once. Each is bound to one user and one file's SHA-256, so a leaked link can only deliver the exact file it was made for, and gives no access to mail. Bodies are read only after the token checks out, and are cut off at 14 MB. Uploaded files stay in memory for 30 minutes (30 MB per user, 60 MB in all) and are never written to disk or the database.
 - The `/api/mcp` endpoint always returns `WWW-Authenticate: Bearer resource_metadata="…"` on 401, per RFC 9728.
 
 ## Out of scope (v1)
