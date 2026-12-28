@@ -230,7 +230,7 @@ missing, install it in the container: `docker compose exec app npm i esbuild --n
 | `send_message`    | Send via the account's SMTP, appending the HTML signature and any attachments (files from `create_upload_link`, or small ones as base64); the sent copy is IMAP-appended to the Sent folder (skipped on Gmail, which saves it automatically). |
 | `reply_message`   | Reply preserving `In-Reply-To` / `References`; same Sent-folder behavior as `send_message`. |
 | `create_upload_link` | Make a one-time link for uploading a file to attach (see [Attaching files](#attaching-files)). |
-| `forward_message` | Forward a message to recipients allowed by `FORWARD_ALLOWLIST` (see [Forwarding allowlist](#forwarding-allowlist); empty = every forward refused). `mode: "inline"` (default) adds a `Fwd:` subject, the comment, the signature, a `---------- Forwarded message ----------` header block (From, Date, Subject, To, Cc) and the sanitized original body with all its attachments (inline `cid:` images included); `mode: "attachment"` attaches the original untouched as a `.eml` (`message/rfc822`). Does not mark the original as read; same Sent-folder behavior as `send_message`. |
+| `forward_message` | Forward a message to recipients allowed by `FORWARD_ALLOWLIST` (see [Forwarding allowlist](#forwarding-allowlist); empty = every forward refused). `mode: "inline"` (default) adds a `Fwd:` subject, the comment, the signature, a `---------- Forwarded message ----------` header block (From, Date, Subject, To, Cc) and the sanitized original body with all its attachments (inline `cid:` images included); `mode: "attachment"` attaches the original untouched as a `.eml` (`message/rfc822`). New files can be added with `attachments`. Does not mark the original as read; same Sent-folder behavior as `send_message`. |
 
 ### Flags & triage
 
@@ -318,7 +318,7 @@ An MCP client can't usefully type a PDF out as base64, so files go in over a sep
 
 1. The client computes the file's SHA-256 and calls `create_upload_link` with it and the file name.
 2. It opens `upload_url` in a browser, chooses the file and presses Upload, or runs `curl -T file "$upload_url"`.
-3. It passes the `upload_id` in `attachments` of `send_message`, `reply_message` or `save_draft`.
+3. It passes the `upload_id` in `attachments` of `send_message`, `reply_message`, `forward_message` or `save_draft`.
 
 One file may be 14 MB. iCloud takes 20 MB per email after encoding, so 14 MB is also about the most one email can carry in total. Files wait in memory for 30 minutes; a restart or the host putting the app to sleep drops them, and the send then fails with a message that says to upload again.
 

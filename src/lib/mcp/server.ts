@@ -130,7 +130,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       capabilities: { tools: {} },
       instructions:
-        "This server gives access to the current user's registered IMAP email accounts AND their CalDAV calendar accounts.\n\nEMAIL — Call list_accounts first to discover email account IDs; the response carries each account's `writingStyleInstructions`, a pre-rendered directive you MUST follow verbatim when drafting via send_message, reply_message or forward_message (it covers language, tone, formality, greeting, sign-off, length, emoji policy and custom user rules). IMAP folders are identified by their path; messages by their UID.\n\nATTACHING FILES — Call create_upload_link with the file's name and SHA-256, upload the file to the returned URL (open it in a browser and use its file picker, or PUT the raw bytes), then pass the upload_id in the attachments of send_message, reply_message or save_draft. Never type a file out as base64.\n\nCALENDAR — Call list_calendar_accounts to discover calendar account IDs (independent of email accounts), then list_calendars to find calendar collection URLs. Events use ETag-based optimistic concurrency: keep the `etag` returned by list_events / get_event and pass it to update_event / delete_event — a stale etag returns 412 Precondition Failed and you should re-fetch.\n\nTIMEZONES — Every event response carries `start`/`end` (UTC ISO), `startLocal`/`endLocal` (wall-clock when a TZID is set) and `tz` (IANA name, e.g. \"Europe/Paris\", or null when stored as UTC). When creating/updating events, pass `tz` to anchor the event to a real timezone — recurring events then survive DST correctly. For `start`/`end`, pass either a floating local time like \"2026-05-01T10:00:00\" interpreted in the given `tz`, or a zoned/UTC ISO (\"…Z\" / \"…+02:00\") which will be converted to the tz local time. Omit `tz` to store the event in UTC. Recurring events return their raw RRULE; pass expand_recurring=true on list_events to expand individual occurrences within the requested time range.\n\nSUBSCRIBED CALENDARS — Subscribed (read-only feed) calendars, such as a work schedule, are not part of CalDAV accounts. Call list_subscribed_calendars, then list_subscribed_events for a time window.",
+        "This server gives access to the current user's registered IMAP email accounts AND their CalDAV calendar accounts.\n\nEMAIL — Call list_accounts first to discover email account IDs; the response carries each account's `writingStyleInstructions`, a pre-rendered directive you MUST follow verbatim when drafting via send_message, reply_message or forward_message (it covers language, tone, formality, greeting, sign-off, length, emoji policy and custom user rules). IMAP folders are identified by their path; messages by their UID.\n\nATTACHING FILES — Call create_upload_link with the file's name and SHA-256, upload the file to the returned URL (open it in a browser and use its file picker, or PUT the raw bytes), then pass the upload_id in the attachments of send_message, reply_message, forward_message or save_draft. Never type a file out as base64.\n\nCALENDAR — Call list_calendar_accounts to discover calendar account IDs (independent of email accounts), then list_calendars to find calendar collection URLs. Events use ETag-based optimistic concurrency: keep the `etag` returned by list_events / get_event and pass it to update_event / delete_event — a stale etag returns 412 Precondition Failed and you should re-fetch.\n\nTIMEZONES — Every event response carries `start`/`end` (UTC ISO), `startLocal`/`endLocal` (wall-clock when a TZID is set) and `tz` (IANA name, e.g. \"Europe/Paris\", or null when stored as UTC). When creating/updating events, pass `tz` to anchor the event to a real timezone — recurring events then survive DST correctly. For `start`/`end`, pass either a floating local time like \"2026-05-01T10:00:00\" interpreted in the given `tz`, or a zoned/UTC ISO (\"…Z\" / \"…+02:00\") which will be converted to the tz local time. Omit `tz` to store the event in UTC. Recurring events return their raw RRULE; pass expand_recurring=true on list_events to expand individual occurrences within the requested time range.\n\nSUBSCRIBED CALENDARS — Subscribed (read-only feed) calendars, such as a work schedule, are not part of CalDAV accounts. Call list_subscribed_calendars, then list_subscribed_events for a time window.",
     },
   );
 
@@ -325,7 +325,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Create upload link for an attachment",
       description:
-        `Make a private, one-time link for uploading one file (at most ${MAX_UPLOAD_BYTES / 1024 / 1024} MB) so it can be attached to an email. Steps: 1. compute the file's SHA-256; 2. call this tool; 3. within ${UPLOAD_LINK_TTL_SECONDS / 60} minutes, open upload_url in a browser, choose the file and press Upload, or PUT the raw bytes (curl -T file URL); 4. pass upload_id in the attachments of send_message, reply_message or save_draft. The link only accepts a file with this exact SHA-256. The file is held in memory for ${UPLOAD_TTL_MS / 60000} minutes and never stored on disk. If the user still has to approve the email, get that first and upload after. A whole email may be at most 20 MB, which is about ${MAX_UPLOAD_BYTES / 1024 / 1024} MB of files. Treat the link as a secret: do not show it to the user or put it in a message.`,
+        `Make a private, one-time link for uploading one file (at most ${MAX_UPLOAD_BYTES / 1024 / 1024} MB) so it can be attached to an email. Steps: 1. compute the file's SHA-256; 2. call this tool; 3. within ${UPLOAD_LINK_TTL_SECONDS / 60} minutes, open upload_url in a browser, choose the file and press Upload, or PUT the raw bytes (curl -T file URL); 4. pass upload_id in the attachments of send_message, reply_message, forward_message or save_draft. The link only accepts a file with this exact SHA-256. The file is held in memory for ${UPLOAD_TTL_MS / 60000} minutes and never stored on disk. If the user still has to approve the email, get that first and upload after. A whole email may be at most 20 MB, which is about ${MAX_UPLOAD_BYTES / 1024 / 1024} MB of files. Treat the link as a secret: do not show it to the user or put it in a message.`,
       inputSchema: {
         filename: z
           .string()
@@ -577,7 +577,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Forward message",
       description:
-        "Forward an existing message. mode=inline (default) quotes the original below a \"---------- Forwarded message ----------\" header block (From, Date, Subject, To, Cc) and re-attaches every original attachment, inline cid: images included; mode=attachment sends the original untouched as a .eml (message/rfc822) attachment. comment_text / comment_html is placed above the forwarded content, followed by the HTML signature when include_signature=true. Follow the account's `writingStyleInstructions` from list_accounts when writing the comment. RECIPIENT ALLOWLIST: forwarding is only possible to recipients listed in the server's FORWARD_ALLOWLIST environment variable, set by the server administrator (it cannot be changed through MCP). Each entry is either an exact address (alice@example.com) or a whole domain (example.com, exact domain only: sub.example.com must be listed separately); matching is case-insensitive. Every recipient in to, cc AND bcc must match, otherwise nothing is sent and the error lists the refused addresses. If FORWARD_ALLOWLIST is empty or unset, every forward is refused; a `*` entry allows any recipient. The original is not marked as read. The forward is IMAP-appended to Sent (skipped on Gmail).",
+        "Forward an existing message. mode=inline (default) quotes the original below a \"---------- Forwarded message ----------\" header block (From, Date, Subject, To, Cc) and re-attaches every original attachment, inline cid: images included; mode=attachment sends the original untouched as a .eml (message/rfc822) attachment. comment_text / comment_html is placed above the forwarded content, followed by the HTML signature when include_signature=true. Follow the account's `writingStyleInstructions` from list_accounts when writing the comment. To add new files next to what the original carries, call create_upload_link first and pass its upload_id in attachments. RECIPIENT ALLOWLIST: forwarding is only possible to recipients listed in the server's FORWARD_ALLOWLIST environment variable, set by the server administrator (it cannot be changed through MCP). Each entry is either an exact address (alice@example.com) or a whole domain (example.com, exact domain only: sub.example.com must be listed separately); matching is case-insensitive. Every recipient in to, cc AND bcc must match, otherwise nothing is sent and the error lists the refused addresses. If FORWARD_ALLOWLIST is empty or unset, every forward is refused; a `*` entry allows any recipient. The original is not marked as read. The forward is IMAP-appended to Sent (skipped on Gmail).",
       inputSchema: {
         account_id: z.string().uuid(),
         folder: z.string(),
@@ -589,6 +589,10 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         comment_html: z.string().optional(),
         mode: z.enum(["inline", "attachment"]).default("inline"),
         include_signature: z.boolean().default(true),
+        attachments: z
+          .array(attachmentSchema)
+          .optional()
+          .describe("New files to add. The original's own attachments are included without listing them."),
         confirm_resend: z
           .boolean()
           .default(false)
@@ -611,6 +615,9 @@ export function buildMcpServer(ctx: McpContext): McpServer {
             ),
           );
         }
+
+        // Checked before the original is fetched, so a missing upload fails fast.
+        const added = toOutgoing(ctx.userId, args.attachments) ?? [];
 
         const acc = await requireAccount(ctx.userId, args.account_id);
         const source = await getMessageSource(acc, args.folder, args.uid);
@@ -674,6 +681,8 @@ export function buildMcpServer(ctx: McpContext): McpServer {
             isInline: a.contentDisposition === "inline",
           }));
         }
+
+        attachments.push(...added);
 
         const result = await sendMail(acc, {
           confirmResend: args.confirm_resend,
