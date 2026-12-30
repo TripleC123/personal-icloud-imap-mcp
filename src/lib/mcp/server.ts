@@ -15,6 +15,7 @@ import {
   deleteMessages,
   getAttachment,
   getMessage,
+  getMessageView,
   getMessageSource,
   getThread,
   listFolders,
@@ -25,6 +26,7 @@ import {
   setMessageFlags,
 } from "@/lib/imap";
 import type { OutgoingAttachment } from "@/lib/smtp";
+import { omitDataImages } from "@/lib/inline-images";
 import { escapeHtml, sanitizeSignatureHtml, saveDraft, sendMail } from "@/lib/smtp";
 import { relayConfig } from "@/lib/relay";
 import { configuredFeeds, displayTz, findFeed, listFeedEvents } from "@/lib/ics-feed";
@@ -66,6 +68,9 @@ function attachmentDownloadUrl(
     expires_at: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
   };
 }
+
+const PICTURE_NOTE =
+  "Pictures embedded in the body appear as `omitted-image:…` notes; where a note has `attachment=N`, fetch it with get_attachment.";
 
 const attachmentSchema = z.object({
   filename: z
@@ -206,7 +211,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Get full message",
       description:
-        "Fetch a full message (headers, text, HTML, attachment metadata).",
+        `Fetch a full message (headers, text, HTML, attachment metadata). ${PICTURE_NOTE}`,
       inputSchema: {
         account_id: z.string().uuid(),
         folder: z.string(),
@@ -216,7 +221,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     async ({ account_id, folder, uid }) => {
       try {
         const acc = await requireAccount(ctx.userId, account_id);
-        const msg = await getMessage(acc, folder, uid);
+        const msg = await getMessageView(acc, folder, uid);
         if (!msg) return errorResult(new Error("message not found"));
         const enriched = {
           ...msg,
@@ -456,7 +461,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           if (args.quote_original) {
             const quoteHeader = `\n\nOn ${original.date ?? ""}, ${original.from ?? ""} wrote:\n`;
             if (bodyText && original.text) {
-              const quoted = original.text
+              const quoted = omitDataImages(original.text)
                 .split("\n")
                 .map((l) => `> ${l}`)
                 .join("\n");
@@ -542,7 +547,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         if (args.quote_original) {
           const quoteHeader = `\n\nOn ${original.date ?? ""}, ${original.from ?? ""} wrote:\n`;
           if (bodyText && original.text) {
-            const quoted = original.text
+            const quoted = omitDataImages(original.text)
               .split("\n")
               .map((l) => `> ${l}`)
               .join("\n");
@@ -709,7 +714,8 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Get full conversation thread",
       description:
-        "Return every message in the same conversation as the anchor message, sorted oldest → newest. Uses Gmail's X-GM-THRID when available (fast, reliable) and falls back to walking the RFC 5322 References / Message-ID chain for generic IMAP. By default searches only the given folder; pass cross_folder=true to scan every mailbox (useful to pick up Sent replies in non-Gmail accounts — on Gmail the All Mail label already contains everything).",
+        "Return every message in the same conversation as the anchor message, sorted oldest → newest. Uses Gmail's X-GM-THRID when available (fast, reliable) and falls back to walking the RFC 5322 References / Message-ID chain for generic IMAP. By default searches only the given folder; pass cross_folder=true to scan every mailbox (useful to pick up Sent replies in non-Gmail accounts — on Gmail the All Mail label already contains everything). " +
+        PICTURE_NOTE,
       inputSchema: {
         account_id: z.string().uuid(),
         folder: z.string(),
