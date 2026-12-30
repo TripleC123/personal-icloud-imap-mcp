@@ -383,9 +383,9 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     },
     async (args) => {
       try {
-        const relay = relayConfig();
+        const relay = relayConfig(ctx.userId);
         if (!relay) return errorResult(new Error("this server does not send through a relay"));
-        if (typeof relay === "string") return errorResult(new Error(`relay misconfigured: ${relay}`));
+        if (typeof relay === "string") return errorResult(new Error(relay));
         const res = await fetch(`${relay.url}/status/${args.request_id}`, {
           headers: { authorization: `Bearer ${relay.secret}` },
           signal: AbortSignal.timeout(10_000),

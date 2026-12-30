@@ -103,6 +103,8 @@ Paste it as `MCP_MASTER_KEY`. Add your Clerk keys (`pk_test_…` / `sk_test_…`
 
 To let `forward_message` work, set `FORWARD_ALLOWLIST` — see [Forwarding allowlist](#forwarding-allowlist). Left empty, every forward is refused.
 
+If your host blocks outgoing SMTP, see [`relay/`](relay/README.md). The relay uses one iCloud login, so it also needs `RELAY_OWNER_USER_ID`: only that user can send through it.
+
 ⚠️ **Losing `MCP_MASTER_KEY` means losing every stored IMAP/SMTP password.** Back it up.
 
 ### 2. Run with Docker

@@ -5,7 +5,13 @@ This Worker runs on Cloudflare's free plan and passes each message to
 iCloud's SMTP server (`smtp.mail.me.com:587`, STARTTLS) for the app.
 
 The app uses it only when **both** `SMTP_RELAY_URL` and `SMTP_RELAY_SECRET`
-are set. With neither set, the app sends over SMTP directly, as before.
+are set. With neither set, the app sends over SMTP directly, as before; with
+only one set, nothing is sent.
+
+The relay signs in with one iCloud address, shared by the whole server, so
+only one user of the app may send through it: the one in
+`RELAY_OWNER_USER_ID`. Anyone else's send is refused and saved to their own
+Drafts.
 
 ## What a send can end as
 
@@ -54,14 +60,26 @@ curl -X POST -H "Authorization: Bearer <RELAY_SECRET>" https://icloud-smtp-relay
 ```
 SMTP_RELAY_URL=https://icloud-smtp-relay.<sub>.workers.dev
 SMTP_RELAY_SECRET=<RELAY_SECRET>
+RELAY_OWNER_USER_ID=<your users.id>
 ```
+
+`RELAY_OWNER_USER_ID` is your row's `id` in the app's database, not the Clerk
+ID. Find it by your Clerk user ID (in the Clerk dashboard):
+
+```sql
+SELECT id FROM users WHERE clerk_user_id = 'user_...';
+```
+
+Don't look it up by email address: another sign-in can add an account with
+your address. While the relay is set up and this is missing or wrong, nothing
+is sent, by anyone; messages are saved to Drafts.
 
 The account in the app must use the same address as `SMTP_FROM`, or every
 send is refused as not_sent.
 
 **Kill switch:** `npx wrangler secret put RELAY_SECRET` with a new value stops
-all sends at once. Removing the two variables from the app does the same on
-the app side.
+all sends at once. Removing the URL and secret from the app does not stop
+sending: the app then sends over SMTP directly.
 
 ## Tests
 

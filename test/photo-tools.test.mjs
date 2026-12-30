@@ -9,7 +9,8 @@ process.env.MCP_MASTER_KEY = randomBytes(32).toString("base64");
 process.env.DATABASE_URL = "postgres://u@127.0.0.1:1/x";
 process.env.APP_BASE_URL = process.env.NEXT_PUBLIC_APP_URL = "https://app.test";
 process.env.FORWARD_ALLOWLIST = "friend@example.com";
-delete process.env.RELAY_URL;
+delete process.env.SMTP_RELAY_URL;
+delete process.env.SMTP_RELAY_SECRET;
 
 const { ImapFlow } = await import("imapflow");
 const nodemailer = (await import("nodemailer")).default;

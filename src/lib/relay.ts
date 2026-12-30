@@ -3,7 +3,11 @@ import { randomBytes } from "node:crypto";
 /**
  * Client for the optional SMTP relay (a Cloudflare Worker, see /relay).
  * Turned on only when both SMTP_RELAY_URL and SMTP_RELAY_SECRET are set; with
- * neither set the app sends over SMTP directly, as before.
+ * neither set the app sends over SMTP directly, as before; with only one set,
+ * nothing is sent.
+ *
+ * The relay has one iCloud login, shared by the whole server, so only the
+ * user named in RELAY_OWNER_USER_ID may send through it.
  */
 
 export type RelayOutcome = "sent" | "not_sent" | "unknown";
@@ -28,18 +32,29 @@ const STATUS_TIMEOUT_MS = 10_000;
 const STATUS_TRIES = 10;
 const STATUS_GAP_MS = 5_000;
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /**
  * Read lazily so a deploy without the variables keeps the old behaviour.
- * Returns null when the relay is off, or an error string when only one of
- * the two variables is set.
+ * Returns null when the relay is off. Returns why it cannot be used, as a
+ * string, when it is set up wrongly or userId is not the owner; nothing may
+ * be sent then, by the relay or directly.
  */
-export function relayConfig(): RelayConfig | null | string {
+export function relayConfig(userId: string): RelayConfig | null | string {
   const url = process.env.SMTP_RELAY_URL?.trim();
   const secret = process.env.SMTP_RELAY_SECRET?.trim();
   if (!url && !secret) return null;
-  if (!url) return "SMTP_RELAY_URL is not set (SMTP_RELAY_SECRET is)";
-  if (!secret) return "SMTP_RELAY_SECRET is not set (SMTP_RELAY_URL is)";
-  if (!/^https:\/\//i.test(url)) return "SMTP_RELAY_URL must start with https://";
+  const incomplete = (why: string) => `the server's relay settings are incomplete (${why})`;
+  if (!url) return incomplete("SMTP_RELAY_URL is not set (SMTP_RELAY_SECRET is)");
+  if (!secret) return incomplete("SMTP_RELAY_SECRET is not set (SMTP_RELAY_URL is)");
+  if (!/^https:\/\//i.test(url)) return incomplete("SMTP_RELAY_URL must start with https://");
+  const owner = process.env.RELAY_OWNER_USER_ID?.trim().toLowerCase();
+  if (!owner) return incomplete("RELAY_OWNER_USER_ID is not set");
+  // The value is not echoed: it may be something private pasted by mistake.
+  if (!UUID.test(owner)) return incomplete("RELAY_OWNER_USER_ID is not a user ID from the users table");
+  if (userId?.trim().toLowerCase() !== owner) {
+    return "this server's mail relay only sends for the server's owner, and this sign-in is not the owner";
+  }
   return { url: url.replace(/\/+$/, ""), secret };
 }
 

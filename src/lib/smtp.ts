@@ -16,6 +16,7 @@ import { claim, fingerprint, settle } from "@/lib/send-ledger";
 
 export type SmtpAccountLike = Pick<
   MailAccount,
+  | "userId"
   | "smtpHost"
   | "smtpPort"
   | "smtpSecure"
@@ -57,8 +58,8 @@ function buildTransport(acc: SmtpAccountLike) {
 }
 
 export async function testSmtpConnection(acc: SmtpAccountLike): Promise<void> {
-  const relay = relayConfig();
-  if (typeof relay === "string") throw new Error(`relay misconfigured: ${relay}`);
+  const relay = relayConfig(acc.userId);
+  if (typeof relay === "string") throw new Error(relay);
   if (relay) {
     await verifyRelay(relay);
     return;
@@ -419,7 +420,7 @@ export async function sendMail(
   acc: SmtpAccountLike,
   input: SendMailInput,
 ): Promise<SendMailResult> {
-  const relay = relayConfig();
+  const relay = relayConfig(acc.userId);
   const mailOptions = buildMailOptions(acc, input);
 
   // Compose the raw MIME once so SMTP and the IMAP copy carry the exact
@@ -429,7 +430,7 @@ export async function sendMail(
   if (typeof relay === "string") {
     const copy = await keepCopy(built, (raw) => saveToDraftsFolder(acc, raw));
     throw new SendFailedError(
-      `Not sent: the server's relay settings are incomplete (${relay}). Nothing went out; ${copy}.`,
+      `Not sent: ${relay}. Nothing went out; ${copy}.`,
       "not_sent",
     );
   }
