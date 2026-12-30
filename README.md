@@ -218,7 +218,7 @@ missing, install it in the container: `docker compose exec app npm i esbuild --n
 | `list_accounts`   | List the current user's configured accounts                             |
 | `list_folders`    | IMAP `LIST` — all mailboxes for a given account                         |
 | `list_messages`   | Headers of the N most recent messages in a folder (with filters)        |
-| `get_message`     | Full message: headers, text, HTML, attachments metadata (with indexes)  |
+| `get_message`     | Full message: headers, text, HTML, attachments metadata (with indexes). Embedded pictures show as short `omitted-image:` notes; large ones are listed as attachments |
 | `get_thread`      | Full conversation around a message; Gmail X-GM-THRID fast-path + RFC 5322 References fallback. `cross_folder=true` scans every mailbox. |
 | `search_messages` | IMAP `SEARCH` by `from`, `to`, `subject`, `body`, date ranges, unread   |
 | `get_attachment`  | Return a signed 15-minute HTTPS download URL for an attachment (file never persisted on the MCP server). Images are also previewed inline. `inline_blob=true` opts into returning the raw base64 as an embedded MCP resource. |

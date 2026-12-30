@@ -1,6 +1,7 @@
 import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
 import { decrypt } from "@/lib/crypto";
+import { viewMessage } from "@/lib/inline-images";
 import type { MailAccount } from "@/lib/db/schema";
 
 export type AccountLike = Pick<
@@ -157,6 +158,67 @@ export interface FullMessage {
   }>;
 }
 
+function messageFields(
+  uid: number,
+  parsed: ParsedMail,
+  html: string | null,
+  text: string | null,
+  files: Array<{
+    filename?: string | null;
+    size?: number;
+    contentType?: string;
+    contentId?: string | null;
+    contentDisposition?: string;
+    isInline?: boolean;
+  }>,
+): FullMessage {
+  return {
+    uid,
+    subject: parsed.subject ?? null,
+    from: parsed.from?.text ?? null,
+    to: addrList(parsed.to),
+    cc: addrList(parsed.cc),
+    date: parsed.date ? parsed.date.toISOString() : null,
+    text,
+    html,
+    messageId: parsed.messageId ?? null,
+    inReplyTo: parsed.inReplyTo ?? null,
+    references: Array.isArray(parsed.references)
+      ? parsed.references
+      : parsed.references
+        ? [parsed.references]
+        : [],
+    attachments: files.map((a, index) => ({
+      index,
+      filename: a.filename ?? null,
+      size: a.size ?? 0,
+      contentType: a.contentType ?? "application/octet-stream",
+      contentId: a.contentId ?? null,
+      isInline: a.isInline ?? a.contentDisposition === "inline",
+    })),
+  };
+}
+
+/** The message for reading: pictures in the body are replaced by short notes. */
+export async function getMessageView(
+  acc: AccountLike,
+  folder: string,
+  uid: number,
+): Promise<FullMessage | null> {
+  return withImap(acc, async (client) => {
+    const lock = await client.getMailboxLock(folder);
+    try {
+      const msg = await client.fetchOne(String(uid), { source: true }, { uid: true });
+      if (!msg || !msg.source) return null;
+      const view = await viewMessage(msg.source);
+      return messageFields(msg.uid, view.parsed, view.html, view.text, view.files);
+    } finally {
+      lock.release();
+    }
+  });
+}
+
+/** The message with its body untouched, for quoting. Do not return it from a tool. */
 export async function getMessage(
   acc: AccountLike,
   folder: string,
@@ -168,31 +230,13 @@ export async function getMessage(
       const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true });
       if (!msg || !msg.source) return null;
       const parsed: ParsedMail = await simpleParser(msg.source);
-      return {
-        uid: msg.uid,
-        subject: parsed.subject ?? null,
-        from: parsed.from?.text ?? null,
-        to: addrList(parsed.to),
-        cc: addrList(parsed.cc),
-        date: parsed.date ? parsed.date.toISOString() : null,
-        text: parsed.text ?? null,
-        html: typeof parsed.html === "string" ? parsed.html : null,
-        messageId: parsed.messageId ?? null,
-        inReplyTo: parsed.inReplyTo ?? null,
-        references: Array.isArray(parsed.references)
-          ? parsed.references
-          : parsed.references
-            ? [parsed.references]
-            : [],
-        attachments: (parsed.attachments ?? []).map((a, index) => ({
-          index,
-          filename: a.filename ?? null,
-          size: a.size ?? 0,
-          contentType: a.contentType ?? "application/octet-stream",
-          contentId: a.contentId ?? null,
-          isInline: a.contentDisposition === "inline",
-        })),
-      };
+      return messageFields(
+        msg.uid,
+        parsed,
+        typeof parsed.html === "string" ? parsed.html : null,
+        parsed.text ?? null,
+        parsed.attachments ?? [],
+      );
     } finally {
       lock.release();
     }
@@ -403,32 +447,10 @@ export async function getThread(
         );
         const msg = fetched || null;
         if (!msg?.source) continue;
-        const parsed: ParsedMail = await simpleParser(msg.source);
+        const view = await viewMessage(msg.source);
         messages.push({
           folder: e.folder,
-          uid: msg.uid,
-          subject: parsed.subject ?? null,
-          from: parsed.from?.text ?? null,
-          to: addrList(parsed.to),
-          cc: addrList(parsed.cc),
-          date: parsed.date ? parsed.date.toISOString() : null,
-          text: parsed.text ?? null,
-          html: typeof parsed.html === "string" ? parsed.html : null,
-          messageId: parsed.messageId ?? null,
-          inReplyTo: parsed.inReplyTo ?? null,
-          references: Array.isArray(parsed.references)
-            ? parsed.references
-            : parsed.references
-              ? [parsed.references]
-              : [],
-          attachments: (parsed.attachments ?? []).map((a, index) => ({
-            index,
-            filename: a.filename ?? null,
-            size: a.size ?? 0,
-            contentType: a.contentType ?? "application/octet-stream",
-            contentId: a.contentId ?? null,
-            isInline: a.contentDisposition === "inline",
-          })),
+          ...messageFields(msg.uid, view.parsed, view.html, view.text, view.files),
         });
       } finally {
         lock.release();
@@ -472,21 +494,10 @@ export async function getAttachment(
     try {
       const msg = await client.fetchOne(String(uid), { source: true }, { uid: true });
       if (!msg || !msg.source) return null;
-      const parsed: ParsedMail = await simpleParser(msg.source);
-      const att = parsed.attachments?.[index];
+      const att = (await viewMessage(msg.source)).files[index];
       if (!att) return null;
-      const buf = Buffer.isBuffer(att.content)
-        ? att.content
-        : Buffer.from(att.content as Uint8Array);
-      return {
-        index,
-        filename: att.filename ?? null,
-        contentType: att.contentType ?? "application/octet-stream",
-        size: att.size ?? buf.length,
-        contentId: att.contentId ?? null,
-        isInline: att.contentDisposition === "inline",
-        base64: buf.toString("base64"),
-      };
+      const { content, ...meta } = att;
+      return { index, ...meta, base64: content.toString("base64") };
     } finally {
       lock.release();
     }
