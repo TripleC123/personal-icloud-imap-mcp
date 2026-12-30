@@ -97,19 +97,79 @@ export async function listCalendars(
   });
 }
 
-async function findCalendar(
-  client: DAVClient,
-  calendarUrl: string,
-): Promise<DAVCalendar> {
-  const cals = await client.fetchCalendars();
+function matchCalendar(cals: DAVCalendar[], calendarUrl: string): DAVCalendar {
   const match = cals.find((c) => normalizeUrl(c.url) === normalizeUrl(calendarUrl));
   if (!match) throw new Error(`Calendar not found: ${calendarUrl}`);
   return match;
 }
 
+async function findCalendar(
+  client: DAVClient,
+  calendarUrl: string,
+): Promise<DAVCalendar> {
+  return matchCalendar(await client.fetchCalendars(), calendarUrl);
+}
+
 function normalizeUrl(u: string): string {
   // strip trailing slash for stable matching
   return u.replace(/\/+$/, "");
+}
+
+function decodeSegment(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+// Path as comparable segments, so "%40" and "@" match but "%2F" does not split.
+function pathKey(path: string): string {
+  return JSON.stringify(path.split("/").map(decodeSegment));
+}
+
+// True if a server that decodes the name again could read "..", or nothing at
+// all, which would leave the request pointing at the calendar itself.
+function hidesAnotherPath(name: string): boolean {
+  let decoded = name;
+  for (let prev = ""; prev !== decoded; ) {
+    prev = decoded;
+    decoded = decoded.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+  return decoded
+    .split(/[/\\]/)
+    .some((part) => /^\.{0,2}$/.test(part.split(";")[0].replace(/[\x00-\x20]/g, "")));
+}
+
+// The app password goes wherever an event request goes, and `eventUrl` comes
+// from the caller. So it must name a file directly inside one of the account's
+// calendars, and the address returned is built on the server's calendar URL.
+function ownEventUrl(cals: DAVCalendar[], eventUrl: string): string {
+  if (cals.length === 0) throw new Error("could not read this account's calendars");
+  const refused = new Error(
+    "event_url is not an event in one of this account's calendars; use the url from list_events or get_event",
+  );
+  // URL parsing silently folds "..", also written "%2e%2e" or with backslashes,
+  // and drops tabs, newlines and outer spaces. So look before parsing.
+  const raw = eventUrl.replace(/[\t\n\r]/g, "").replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "");
+  if (/(^|[/\\])(\.|%2e){1,2}([/\\?#]|$)/i.test(raw) || !URL.canParse(raw)) throw refused;
+  const url = new URL(raw);
+  if (url.username || url.password || url.search || url.hash) throw refused;
+
+  const slash = url.pathname.lastIndexOf("/");
+  const folder = pathKey(url.pathname.slice(0, slash));
+  const name = url.pathname.slice(slash + 1);
+  if (hidesAnotherPath(name)) throw refused;
+
+  const own = cals.map((c) => new URL(c.url));
+  // Never a calendar itself: deleting that would delete everything in it.
+  const self = pathKey(normalizeUrl(url.pathname));
+  if (own.some((c) => pathKey(normalizeUrl(c.pathname)) === self)) throw refused;
+  const calendar = own.find(
+    (c) => c.origin === url.origin && pathKey(normalizeUrl(c.pathname)) === folder,
+  );
+  if (!calendar) throw refused;
+  return `${calendar.origin}${normalizeUrl(calendar.pathname)}/${name}`;
 }
 
 export interface AttendeeOut {
@@ -641,8 +701,9 @@ export async function createEvent(
     if (!res.ok) {
       throw new Error(`createCalendarObject failed: ${res.status} ${res.statusText}`);
     }
-    const url = res.headers.get("location") ??
-      `${normalizeUrl(calendarUrl)}/${uid}.ics`;
+    // Where the PUT went. A Location header may name another host, which
+    // update_event and delete_event would then refuse.
+    const url = `${normalizeUrl(calendar.url)}/${uid}.ics`;
     const etag = res.headers.get("etag");
     return { url, etag, uid };
   });
@@ -802,10 +863,12 @@ export async function updateEvent(
   patch: UpdateEventPatch,
 ): Promise<UpdateEventResult> {
   return withDav(acc, async (client) => {
-    const calendar = await findCalendar(client, calendarUrl);
+    const cals = await client.fetchCalendars();
+    const calendar = matchCalendar(cals, calendarUrl);
+    const target = ownEventUrl(cals, eventUrl);
     const objects = await client.fetchCalendarObjects({
       calendar,
-      objectUrls: [eventUrl],
+      objectUrls: [target],
     });
     const obj = objects[0];
     if (!obj || typeof obj.data !== "string") {
@@ -817,7 +880,7 @@ export async function updateEvent(
     applyPatch(vevent, patch);
     const newData = comp.toString();
     const res = await client.updateCalendarObject({
-      calendarObject: { url: eventUrl, etag, data: newData },
+      calendarObject: { url: target, etag, data: newData },
     });
     if (!res.ok) {
       if (res.status === 412) {
@@ -837,8 +900,9 @@ export async function deleteEvent(
   etag?: string,
 ): Promise<{ ok: true }> {
   return withDav(acc, async (client) => {
+    const target = ownEventUrl(await client.fetchCalendars(), eventUrl);
     const res = await client.deleteCalendarObject({
-      calendarObject: { url: eventUrl, etag: etag ?? "", data: "" },
+      calendarObject: { url: target, etag: etag ?? "", data: "" },
     });
     if (!res.ok) {
       if (res.status === 412) {
