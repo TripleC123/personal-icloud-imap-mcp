@@ -24,7 +24,7 @@ import {
 // Recurring events return the master + raw RRULE by default. Pass
 // expandRecurring=true to have the server walk ICAL.Event#iterator() bounded
 // by the requested range; each occurrence's local components are reconverted
-// to UTC through the master's TZID.
+// to UTC through the master's TZID, or the override's own if it has one.
 
 export type CalendarAccountLike = Pick<
   CalendarAccount,
@@ -409,12 +409,19 @@ function timeAsLocalIso(t: ICAL.Time, tzid: string | null): string | null {
   );
 }
 
+// Limits for one repeating event, so that a hostile rule (every second, say)
+// cannot hang the server or flood the reply. Slots before the window count
+// towards the first one: it allows 54 years of a daily event.
+const MAX_SLOTS = 20_000;
+const MAX_OCCURRENCES = 2_000;
+// How far past the window to look for slots that an override moved into it.
+const MAX_LOOKAHEAD_MS = 5 * 366 * 86_400_000;
+
 function expandOccurrences(
   obj: DAVCalendarObject,
   calendarUrl: string,
   rangeStart: Date,
   rangeEnd: Date,
-  cap = 500,
 ): ExpandedOccurrence[] {
   const data = typeof obj.data === "string" ? obj.data : null;
   if (!data) return [];
@@ -452,31 +459,52 @@ function expandOccurrences(
     });
     return out;
   }
+  // Slots are walked in order, but an override can move one either way. So go on
+  // past the window up to the last overridden slot (plus a day, as this ignores
+  // timezones).
+  let lastSlot = rangeEnd.getTime();
+  for (const o of Object.values(event.exceptions)) {
+    lastSlot = Math.max(lastSlot, (o.recurrenceId.toUnixTime() + 86_400) * 1000);
+  }
+  lastSlot = Math.min(lastSlot, rangeEnd.getTime() + MAX_LOOKAHEAD_MS);
+
   const iterator = event.iterator();
   let next = iterator.next();
-  let count = 0;
-  while (next && count < cap) {
-    const occStart = timeAsUtcDate(next, tzid);
-    if (occStart >= rangeEnd) break;
-    const details = event.getOccurrenceDetails(next);
-    const occEnd = timeAsUtcDate(details.endDate, endTzid);
-    if (occEnd > rangeStart) {
-      out.push({
-        uid: event.uid ?? "",
-        url: obj.url,
-        calendarUrl,
-        summary: details.item.summary ?? null,
-        start: occStart.toISOString(),
-        end: occEnd.toISOString(),
-        startLocal: timeAsLocalIso(next, tzid),
-        endLocal: timeAsLocalIso(details.endDate, endTzid),
-        tz: tzid,
-        allDay: details.startDate.isDate === true,
-        recurrenceId: occStart.toISOString(),
-      });
+  let slots = 0;
+  for (; next && slots < MAX_SLOTS && out.length < MAX_OCCURRENCES; next = iterator.next(), slots++) {
+    const slot = timeAsUtcDate(next, tzid);
+    const { item, startDate, endDate } = event.getOccurrenceDetails(next);
+    let startTz = tzid;
+    let endTz = endTzid;
+    if (item !== event) {
+      // An override has its own times, in its own timezone.
+      const ownEnd = item.component.getFirstProperty("dtend");
+      startTz = readTzid(item.component.getFirstProperty("dtstart"));
+      endTz = ownEnd ? readTzid(ownEnd) : startTz;
     }
-    next = iterator.next();
-    count += 1;
+    const start = timeAsUtcDate(startDate, startTz);
+    if (start >= rangeEnd) {
+      if (slot.getTime() >= lastSlot) break;
+      continue;
+    }
+    const end = timeAsUtcDate(endDate, endTz);
+    if (end <= rangeStart) continue;
+    out.push({
+      uid: event.uid ?? "",
+      url: obj.url,
+      calendarUrl,
+      summary: item.summary ?? null,
+      start: start.toISOString(),
+      end: end.toISOString(),
+      startLocal: timeAsLocalIso(startDate, startTz),
+      endLocal: timeAsLocalIso(endDate, endTz),
+      tz: startTz,
+      allDay: startDate.isDate === true,
+      recurrenceId: slot.toISOString(),
+    });
+  }
+  if (next && (slots >= MAX_SLOTS || out.length >= MAX_OCCURRENCES)) {
+    console.warn(`Repeating event cut short after ${slots} repeats (${out.length} listed): ${obj.url}`);
   }
   return out;
 }

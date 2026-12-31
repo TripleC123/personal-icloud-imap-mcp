@@ -10,7 +10,7 @@
 
 export function isValidIanaTz(tz: string): boolean {
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    fmt(tz); // cached: this runs for every repeat of an event
     return true;
   } catch {
     return false;
