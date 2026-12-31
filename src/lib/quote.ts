@@ -27,9 +27,18 @@ const { parentPort, workerData } = require("node:worker_threads");
 })().then((out) => parentPort.postMessage(out));
 `;
 
+// One thread at a time: several slow ones together could use up the memory.
+let queue: Promise<unknown> = Promise.resolve();
+
 /** The result, or null if the HTML is too large, too slow or breaks the parser. */
 function inWorker(job: "clean" | "text", html: string): Promise<string | null> {
   if (html.replace(/data:[^"'\s>)]*/gi, "").length > MAX_MARKUP) return Promise.resolve(null);
+  const result = queue.then(() => runWorker(job, html));
+  queue = result.catch(() => {});
+  return result;
+}
+
+function runWorker(job: "clean" | "text", html: string): Promise<string | null> {
   return new Promise((resolve) => {
     const worker = new Worker(WORKER, {
       eval: true,

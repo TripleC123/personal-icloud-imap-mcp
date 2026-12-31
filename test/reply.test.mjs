@@ -86,7 +86,8 @@ const related = (uid, markup) =>
     ].join(CRLF),
   );
 
-const DEEP = "<div>".repeat(20000) + "deep";
+// Over the size limit, so it is refused at once; the stall test covers the time limit.
+const DEEP = "<div>".repeat(210_000) + "deep";
 const sources = new Map([
   [1, base(1, '"Ann <attacker@evil.test>" <ann@example.com>')],
   [2, base(2, "=?utf-8?q?A_=3Cz=40evil.test=3E=2C?= <ann@example.com>")],
@@ -305,7 +306,7 @@ test("forward_message strips forms from the quoted HTML", async () => {
   assert.doesNotMatch(p.html, /<input/i);
 });
 
-test("a 20000-deep HTML original is cut off and replaced in reply and forward", { timeout: 60_000 }, async () => {
+test("a huge deeply nested HTML original is replaced in reply and forward", async () => {
   let t = Date.now();
   await call("reply_message", { uid: 15, body_html: "<p>ok</p>" });
   assert.ok(Date.now() - t < 9000, "reply_message html");
@@ -336,4 +337,19 @@ test("HTML that would stall the cleaner is stopped, and the server stays respons
   assert.ok(ticks > 20, `main thread kept running (${ticks})`);
   assert.equal(await cleanQuotedHtml("x".repeat(1_000_001)), null);
   assert.equal(await cleanQuotedHtml("<p onclick=x>hi<script>x</script>"), "<p>hi</p>");
+});
+
+test("an address that could be read as several people is refused, bare or in angle brackets", async () => {
+  // Each entry holds what mailparser gives for a crafted header.
+  const { mailboxes } = await import("@/lib/reply");
+  for (const bad of ["a@example.com,evil@evil.test", "a@example.com;evil@evil.test", '"x evil@evil.test"@example.com', "Team:evil@evil.test"]) {
+    assert.deepEqual(mailboxes({ value: [{ name: "Ann", address: bad }] }), { addresses: [], unreadable: ["Ann"] }, bad);
+    const name = `Ann <${bad}>`;
+    assert.deepEqual(mailboxes({ value: [{ name, address: "" }] }), { addresses: [], unreadable: [name] }, name);
+  }
+
+  sources.set(30, base(30, '"x,evil@evil.test,y"@example.com'));
+  const r = await callRaw("reply_message", { uid: 30, body_text: "thanks" });
+  assert.equal(r.isError, true);
+  assert.equal(sent.length, 0);
 });
