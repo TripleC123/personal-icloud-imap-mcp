@@ -232,7 +232,7 @@ missing, install it in the container: `docker compose exec app npm i esbuild --n
 | Tool              | Purpose                                                                 |
 | ----------------- | ----------------------------------------------------------------------- |
 | `send_message`    | Send via the account's SMTP, appending the HTML signature and any attachments (files from `create_upload_link`, or small ones as base64); the sent copy is IMAP-appended to the Sent folder (skipped on Gmail, which saves it automatically). |
-| `reply_message`   | Reply preserving `In-Reply-To` / `References`; same Sent-folder behavior as `send_message`. |
+| `reply_message`   | Reply preserving `In-Reply-To` / `References`; same Sent-folder behavior as `send_message`. Goes to Reply-To when the original has one; `reply_all` keeps everyone on To and Cc. |
 | `create_upload_link` | Make a one-time link for uploading a file to attach (see [Attaching files](#attaching-files)). |
 | `forward_message` | Forward a message to recipients allowed by `FORWARD_ALLOWLIST` (see [Forwarding allowlist](#forwarding-allowlist); empty = every forward refused). `mode: "inline"` (default) adds a `Fwd:` subject, the comment, the signature, a `---------- Forwarded message ----------` header block (From, Date, Subject, To, Cc) and the sanitized original body with all its attachments (inline `cid:` images included); `mode: "attachment"` attaches the original untouched as a `.eml` (`message/rfc822`). New files can be added with `attachments`. Does not mark the original as read; same Sent-folder behavior as `send_message`. |
 
@@ -252,10 +252,10 @@ missing, install it in the container: `docker compose exec app npm i esbuild --n
 | ----------------- | ----------------------------------------------------------------------- |
 | `move_messages`   | Move UIDs from one folder to another                                    |
 | `copy_messages`   | Copy UIDs to another folder without removing the original               |
-| `delete_messages` | Move to Trash by default; `permanent: true` expunges                    |
+| `delete_messages` | Move to Trash. Mail is never erased for good                            |
 | `create_folder`   | Create a new IMAP mailbox (supports hierarchical paths)                 |
 | `rename_folder`   | Rename or reparent a mailbox                                            |
-| `delete_folder`   | Delete a mailbox (INBOX is rejected)                                    |
+| `delete_folder`   | Delete an empty mailbox (INBOX is rejected)                             |
 
 ### Calendar (CalDAV)
 
