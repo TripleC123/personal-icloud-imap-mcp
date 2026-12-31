@@ -213,3 +213,20 @@ test("a far-off override does not make the server walk centuries ahead", async (
   assert.deepEqual(await list(...week), []);
   assert.ok(Date.now() - from < 5_000);
 });
+
+test("a broken override after the window does not fail the query", async () => {
+  const noStart = vevent(`RECURRENCE-ID${CT}20270211T230000`, "SUMMARY:Broken");
+  const textId = vevent("RECURRENCE-ID;VALUE=TEXT:foo", `DTSTART${CT}20270301T100000`, "SUMMARY:Broken");
+  for (const broken of [noStart, textId]) {
+    files = [file(ZONE, weekly, broken)];
+    assert.deepEqual(await brief(...week), [["Weekly", SLOT, "2027-01-22T05:30:00.000Z", SLOT]]);
+  }
+});
+
+test("an override with an unknown timezone is read in the series' zone", async () => {
+  files = [file(ZONE, weekly, vevent(
+    "SUMMARY:Odd", `RECURRENCE-ID${CT}20270121T230000`,
+    "DTSTART;TZID=Nowhere Standard Time:20270121T230000", "DTEND;TZID=Nowhere Standard Time:20270121T233000",
+  ))];
+  assert.deepEqual(await brief(...week), [["Odd", SLOT, "2027-01-22T05:30:00.000Z", SLOT]]);
+});
