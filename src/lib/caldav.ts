@@ -532,6 +532,49 @@ export interface ListEventsResult {
   occurrences?: ExpandedOccurrence[];
 }
 
+// iCloud leaves a repeating event out when the window holds only the new time of
+// a moved occurrence, but not when it also holds an ordinary one. So look again
+// this far around the window. 18 days reach an ordinary slot from anywhere in a
+// series that repeats at least every five weeks, which covers monthly ones.
+const MOVED_PAD_MS = 18 * 86_400_000;
+const LAST_DATE_MS = Date.UTC(9999, 11, 31, 23, 59, 59);
+
+// Events that the server left out of `found` but that do have an occurrence in
+// the window. Only what is new is downloaded.
+async function fetchMovedIntoWindow(
+  client: DAVClient,
+  calendar: DAVCalendar,
+  found: DAVCalendarObject[],
+  opts: ListEventsOptions,
+): Promise<{ object: DAVCalendarObject; occurrences: ExpandedOccurrence[] }[]> {
+  const min = opts.timeMin.getTime();
+  const max = opts.timeMax.getTime();
+  const key = (url: string) => pathKey(new URL(url).pathname);
+  const seen = new Set(found.map((o) => key(o.url)));
+  const nearby = await client.fetchCalendarObjects({
+    calendar,
+    // Padding must not ask for a date before 1970 or after 9999 by itself.
+    timeRange: {
+      start: new Date(Math.max(min - MOVED_PAD_MS, Math.min(min, 0))).toISOString(),
+      end: new Date(Math.min(max + MOVED_PAD_MS, Math.max(max, LAST_DATE_MS))).toISOString(),
+    },
+    urlFilter: (url) => url.includes(".ics") && !seen.has(key(url)),
+  });
+  const moved = [];
+  for (const object of nearby) {
+    // Without an override nothing was moved, and the server's answer stands.
+    if (typeof object.data !== "string" || !/^RECURRENCE-ID[;:]/im.test(object.data)) continue;
+    try {
+      const occurrences = expandOccurrences(object, opts.calendarUrl, opts.timeMin, opts.timeMax);
+      if (occurrences.length > 0) moved.push({ object, occurrences });
+    } catch {
+      // The server did not list this event, so it must not fail the query.
+      console.warn(`Could not check an event near the window: ${object.url}`);
+    }
+  }
+  return moved;
+}
+
 export async function listEvents(
   acc: CalendarAccountLike,
   opts: ListEventsOptions,
@@ -545,8 +588,9 @@ export async function listEvents(
         end: opts.timeMax.toISOString(),
       },
     });
+    const moved = await fetchMovedIntoWindow(client, calendar, objects, opts);
     const events: NormalizedEvent[] = [];
-    for (const o of objects) {
+    for (const o of [...objects, ...moved.map((m) => m.object)]) {
       const n = normalizeFromObject(o, opts.calendarUrl);
       if (n) events.push(n);
     }
@@ -557,6 +601,7 @@ export async function listEvents(
         ...expandOccurrences(o, opts.calendarUrl, opts.timeMin, opts.timeMax),
       );
     }
+    for (const m of moved) occurrences.push(...m.occurrences);
     return { events, occurrences };
   });
 }
