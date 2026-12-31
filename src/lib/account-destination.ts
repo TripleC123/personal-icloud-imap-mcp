@@ -37,7 +37,12 @@ export function planMailUpdate(existing: MailDestination, input: MailInput): Pla
   for (const kind of ["imap", "smtp"] satisfies HostKind[]) {
     const host = input[`${kind}Host`] ?? existing[`${kind}Host`];
     const port = input[`${kind}Port`] ?? existing[`${kind}Port`];
-    if (normalizeHost(host) === normalizeHost(existing[`${kind}Host`]) && port === existing[`${kind}Port`]) continue;
+    const saved = existing[`${kind}Host`];
+    if (normalizeHost(host) === normalizeHost(saved) && port === existing[`${kind}Port`]) {
+      // Same server: only tidy a host that was saved with spaces or capitals.
+      if (saved !== normalizeHost(saved) && isKnownHost(kind, saved)) patch[`${kind}Host`] = normalizeHost(saved);
+      continue;
+    }
     if (!isKnownHost(kind, host)) {
       return { refusal: { error: unknownHostMessage(kind, host), field: `${kind}Host` } };
     }

@@ -120,5 +120,12 @@ test("new accounts must use iCloud too", async () => {
   };
   await refused(send(mailRoutes.POST, { ...account, smtpHost: "evil.test" }), "smtpHost");
   await refused(send(calRoutes.POST, { label: "a", caldavUrl: "https://evil.test", username: "me", password: "hunter2" }), "caldavUrl");
-  assert.equal((await send(mailRoutes.POST, account)).status, 201);
+  assert.equal((await send(mailRoutes.POST, { ...account, imapHost: " IMAP.mail.me.com " })).status, 201);
+  assert.equal(writes.at(-1).imapHost, "imap.mail.me.com");
+});
+
+test("a host is saved without stray spaces, and an old one is tidied on save", async () => {
+  row = { ...SAVED, imapHost: "imap.mail.me.com " };
+  assert.equal((await mail({ imapHost: "imap.mail.me.com" })).status, 200);
+  assert.equal(writes[0].imapHost, "imap.mail.me.com");
 });

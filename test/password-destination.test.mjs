@@ -72,7 +72,9 @@ const hops = {
 for (const [name, server] of Object.entries(hops)) {
   test(`a ${name} to another host gets no request`, async () => {
     answer = server;
-    await testCalDavConnection(cal("https://caldav.icloud.com")).catch(() => {});
+    const error = await testCalDavConnection(cal("https://caldav.icloud.com")).then(() => null, (e) => e);
+    // When sign-in fails because of the refusal, the message says so.
+    if (error) assert.match(error.message, /not an allowed CALDAV server/);
     assert.ok(requests.length > 0);
     for (const r of requests) assert.match(new URL(r.url).host, /^caldav\.icloud\.com$/, r.url);
   });
