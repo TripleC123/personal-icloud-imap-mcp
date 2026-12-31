@@ -192,10 +192,9 @@ export async function occurrencesFromIcs(
   // The events share these. One that was stopped can leave a zone with half of
   // its clock changes, and the next event an hour off, so then start afresh.
   const resetZones = () => {
-    for (const vtz of zones) {
-      const zone = root.getTimeZoneByID(String(vtz.getFirstPropertyValue("tzid")));
-      if (zone) zone.fromData(zone.component);
-    }
+    // Only the zones in use: looking each one up by name takes a scan of them all.
+    const used = (root as unknown as { _timezoneCache?: Map<string, ICAL.Timezone> | null })._timezoneCache;
+    for (const zone of used?.values() ?? []) zone.fromData(zone.component);
   };
 
   const masters = new Map<string, ICAL.Component>();
@@ -304,7 +303,11 @@ export async function occurrencesFromIcs(
       return true;
     };
     // All that the outcome depends on, so that another feed's event is not taken for this one.
-    const source = group.flatMap((i) => [i.ve, ...(exceptions.get(i.uid) ?? [])]).map(sourceOf);
+    // Only a series' master depends on its overrides. Adding them to each loose
+    // override as well would take quadratic time.
+    const source = group
+      .flatMap((i) => [i.ve, ...(masters.get(i.uid) === i.ve ? (exceptions.get(i.uid) ?? []) : [])])
+      .map(sourceOf);
     const ok = await reader.read(zoneSource + source.join(""), name, all);
     if (!ok) {
       out.length = before;

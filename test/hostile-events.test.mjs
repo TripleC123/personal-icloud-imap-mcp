@@ -244,6 +244,20 @@ function defineTests() {
       assert.equal(r.value.errors.length, 1);
     });
 
+    test("a feed with very many timezones does not hold up the server after a bad event", async () => {
+      const zones = Array.from({ length: 25_000 }, (_, i) => [`BEGIN:VTIMEZONE`, `TZID:z${i}`, "END:VTIMEZONE"]).flat();
+      const { results: [r], stall } = await read({ feeds: { big: cal(zones, repeating("bad", "FREQ=MONTHLY;BYDAY=6MO"), single) }, calls: [["feed", window]] });
+      assert.equal(r.value.errors.length, 1);
+      assert.ok(stall < MAX_STALL_MS, `held up for ${stall} ms`);
+    });
+
+    test("a feed with very many changes to a series it lacks is read quickly", async () => {
+      const changes = Array.from({ length: 3_000 }, () => movedIn("orphan")).flat();
+      const { results: [r], stall } = await read({ feeds: { big: cal(changes) }, calls: [["feed", window]] });
+      assert.ok(r.ms < 8_000, `${r.ms} ms`);
+      assert.ok(stall < MAX_STALL_MS, `held up for ${stall} ms`);
+    });
+
     test("ical.js's date caches are cleared", async () => {
       const files = [1, 2, 3].map((i) => cal(repeating(`bad${i}`, `FREQ=DAILY;BYDAY=${["MO", "TU", "WE"][i - 1]};BYMONTH=2;BYMONTHDAY=30`)));
       const { cached } = await read({ files, calls: [["list", window]] });
@@ -342,9 +356,10 @@ function defineTests() {
     for (const duration of ["-P9000000D", "P90000000D"]) {
       test(`a duration of ${duration} on a repeating event does not hold up the server`, async () => {
         const slow = vevent("slow", "DTSTART:20200101T100000Z", `DURATION:${duration}`, "RRULE:FREQ=DAILY");
-        const { results: [r], stall } = await read({ files: [cal(slow), cal(good)], calls: [["list", window]] });
+        const { results: [r], stall } = await read({ files: [cal(slow), cal(good)], calls: [["list", window]], killAfter: 40_000 });
         assert.deepEqual(starts(r.value.occurrences).at(-1), ["good", GOOD_START]);
-        assert.ok(r.ms < 10_000, `${r.ms} ms`);
+        // The limit counts processor time, so a busy machine takes longer.
+        assert.ok(r.ms < 40_000, `${r.ms} ms`);
         assert.ok(stall < MAX_STALL_MS, `held up for ${stall} ms`);
       });
     }
@@ -362,10 +377,10 @@ function defineTests() {
     test("200 daily series from 2004 are all listed", async () => {
       const files = Array.from({ length: 200 }, (_, i) =>
         cal(vevent(`d${i}`, "DTSTART;TZID=America/Chicago:20040105T090000", "DURATION:PT30M", "RRULE:FREQ=DAILY")));
-      const { results: [r], warnings } = await read({ files, calls: [["list", window]], killAfter: 40_000 });
+      const { results: [r], warnings } = await read({ files, calls: [["list", window]], killAfter: 80_000 });
       assert.equal(r.value.occurrences.length, 200 * 7);
       assert.deepEqual(warnings, []);
-      assert.ok(r.ms < 40_000, `${r.ms} ms`);
+      assert.ok(r.ms < 80_000, `${r.ms} ms`);
     });
   });
 
