@@ -83,6 +83,11 @@ mock.method(P, "fetchOne", async (uid) => ({
   source: source(Number(uid)),
   envelope: { messageId: `<m${uid}@example.com>` },
 }));
+mock.method(P, "fetch", async function* (range) {
+  for (const uid of range.split(",").map(Number)) {
+    yield { uid, envelope: { messageId: `<m${uid}@example.com>` }, headers: Buffer.from("References: <m1@example.com>\r\n\r\n") };
+  }
+});
 mock.method(P, "append", async (folder, raw) => void appended.push(raw));
 mock.method(nodemailer, "createTransport", () => ({
   sendMail: async (m) => (sent.push(m.raw), { accepted: ["a"] }),

@@ -29,6 +29,7 @@ import type { OutgoingAttachment } from "@/lib/smtp";
 import { parseMail } from "@/lib/parse-mail";
 import { cleanQuotedHtml, originalText, UNQUOTABLE } from "@/lib/quote";
 import { mailboxes, quoteOriginal, replyRecipients, replySubject } from "@/lib/reply";
+import { shortenThread } from "@/lib/thread-size";
 import { TOOL_HINTS } from "@/lib/mcp/annotations";
 import { escapeHtml, sanitizeSignatureHtml, saveDraft, sendMail } from "@/lib/smtp";
 import { relayConfig } from "@/lib/relay";
@@ -712,7 +713,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     {
       title: "Get full conversation thread",
       description:
-        "Return every message in the same conversation as the anchor message, sorted oldest → newest. Uses Gmail's X-GM-THRID when available (fast, reliable) and falls back to walking the RFC 5322 References / Message-ID chain for generic IMAP. By default searches only the given folder; pass cross_folder=true to scan every mailbox (useful to pick up Sent replies in non-Gmail accounts — on Gmail the All Mail label already contains everything). " +
+        "Return every message in the same conversation as the anchor message, sorted oldest → newest. Uses Gmail's X-GM-THRID when available (fast, reliable) and falls back to walking the RFC 5322 References / Message-ID chain for generic IMAP. By default searches only the given folder; pass cross_folder=true to scan every mailbox (useful to pick up Sent replies in non-Gmail accounts — on Gmail the All Mail label already contains everything). A thread too long for one answer is shortened: `shortened` then appears at the top and on each message that lost something, and says what; use get_message for one complete message, or full=true for all of it. " +
         PICTURE_NOTE,
       inputSchema: {
         account_id: z.string().uuid(),
@@ -728,10 +729,14 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           .min(1)
           .max(200)
           .default(50)
-          .describe("Cap on the number of messages returned."),
+          .describe("Cap on the number of messages returned. A longer thread keeps the anchor message and the newest ones."),
+        full: z
+          .boolean()
+          .default(false)
+          .describe("Return everything, however long. By default a very long thread is shortened to fit in one answer."),
       },
     },
-    async ({ account_id, folder, uid, cross_folder, max_messages }) => {
+    async ({ account_id, folder, uid, cross_folder, max_messages, full }) => {
       try {
         const acc = await requireAccount(ctx.userId, account_id);
         const thread = await getThread(acc, folder, uid, {
@@ -740,6 +745,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         });
         if (!thread) return errorResult(new Error("anchor message not found"));
         const enriched = {
+          about_this_result: UNTRUSTED_NOTICE,
           strategy: thread.strategy,
           threadId: thread.threadId,
           truncated: thread.truncated,
@@ -759,7 +765,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
             })),
           })),
         };
-        return untrustedResult(enriched);
+        return jsonResult(full ? enriched : await shortenThread(enriched, { folder, uid }));
       } catch (e) {
         return errorResult(e);
       }

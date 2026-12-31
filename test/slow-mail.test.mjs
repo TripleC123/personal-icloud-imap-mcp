@@ -70,6 +70,11 @@ mock.method(P, "fetchOne", async (uid) => {
   return source ? { uid: Number(uid), source, envelope: { messageId: `<r${uid}@example.com>` } } : false;
 });
 mock.method(P, "search", async () => [...sources.keys()]);
+mock.method(P, "fetch", async function* (range) {
+  for (const uid of range.split(",").map(Number)) {
+    yield { uid, envelope: { messageId: `<r${uid}@example.com>` }, headers: Buffer.from("References: <r1@example.com>\r\n\r\n") };
+  }
+});
 mock.method(P, "append", async (folder, raw) => void appended.push(raw));
 mock.method(nodemailer, "createTransport", () => ({
   sendMail: async (m) => (sent.push(m.raw), { accepted: ["a"] }),
@@ -142,6 +147,23 @@ test("a thread full of slow messages is hurried, and a normal one in it keeps it
   assert.ok(Date.now() - started < 25_000, `${Date.now() - started} ms`);
   assert.ok(stall < 1500, `stood still for ${Math.round(stall)} ms`);
   assert.match(json.messages.find((m) => m.uid === 7).text, /^normal/);
+});
+
+test("get_thread is shortened by default, with the notice first, and full: true gives everything", async () => {
+  const words = (uid) => Array.from({ length: 5_000 }, (_, i) => `w${(i * uid * 7919) % 10_007}`).join(" ");
+  for (let uid = 1; uid <= 8; uid++) sources.set(uid, multipart(uid, "alternative", [["text/plain", words(uid)], ["text/html", `<p>${words(uid)}</p>`]]));
+  const args = { account_id: account.id, folder: "INBOX", uid: 1 };
+  const read = async (more) => (await client.callTool({ name: "get_thread", arguments: { ...args, ...more } })).content[0].text;
+  const short = await read({});
+  assert.ok(short.length <= 120_000, `${short.length}`);
+  assert.ok(short.startsWith('{\n  "about_this_result": "Names, addresses'));
+  assert.match(JSON.parse(short).shortened, /too long/);
+  const full = JSON.parse(await read({ full: true }));
+  assert.equal(full.shortened, undefined);
+  for (const m of full.messages) {
+    assert.equal(m.text.trim(), words(m.uid));
+    assert.ok(m.html.includes(words(m.uid)) && !m.shortened);
+  }
 });
 
 test("a forwarded original is complete although its text took the slow way", { timeout: 60_000 }, async () => {

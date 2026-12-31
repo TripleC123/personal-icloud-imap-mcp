@@ -312,13 +312,33 @@ export interface ThreadFetchResult {
 /** Stop starting new folder searches after this long, so the caller gets an answer. */
 const THREAD_SEARCH_MS = 60_000;
 
+/** Give up on a folder once it has refused this many searches. */
+const MAX_REFUSALS = 2;
+
 /**
  * The complete <ids> in raw header values. Header search matches any part of a
- * header, so a bare "@" from a crafted mail would pull in unrelated mail.
+ * header, so a bare "@" from a crafted mail would pull in unrelated mail. A
+ * value that is nothing but one id without its brackets counts as well.
  */
-export function messageIds(...raw: Array<string | null | undefined>): string[] {
-  // eslint-disable-next-line no-control-regex
-  return raw.flatMap((v) => v?.match(/<[^<>\x00-\x1f\x7f]{1,500}>/g) ?? []);
+export function messageIds(raw: Array<string | null | undefined>): string[] {
+  return raw.flatMap((v) => {
+    // eslint-disable-next-line no-control-regex
+    const ids = v?.match(/<[^<>\x00-\x1f\x7f]{1,500}>/g);
+    // eslint-disable-next-line no-control-regex
+    return ids ?? v?.trim().match(/^[^\s<>@\x00-\x1f\x7f]{1,250}@[^\s<>@\x00-\x1f\x7f]{1,249}$/)?.map((id) => `<${id}>`) ?? [];
+  });
+}
+
+const bare = (id: string) => id.replace(/^<|>$/g, "");
+
+/** Whether a header block names one of the ids in full. Search also finds parts of longer ids. */
+function namesOneOf(ids: Set<string>, headers: Buffer | undefined): boolean {
+  const raw = headers?.toString("utf8") ?? "";
+  // Long ids are sometimes folded in the middle.
+  const joined = raw.replace(/\s+/g, "");
+  for (const id of ids) if (joined.includes(id.replace(/\s+/g, ""))) return true;
+  for (const m of raw.matchAll(/[^\s<>,]+/g)) if (ids.has(`<${m[0]}>`)) return true;
+  return false;
 }
 
 export async function getThread(
@@ -375,19 +395,22 @@ export async function getThread(
     if (!anchorEnv) return null;
 
     // Deduplicate messages across folders by Message-ID (preferred) or (folder,uid).
-    type Entry = { folder: string; uid: number };
+    type Entry = { folder: string; uid: number; byServer?: boolean };
     const collected = new Map<string, Entry>();
     const keyFor = (f: string, u: number) => `${f}#${u}`;
-    collected.set(keyFor(folder, uid), { folder, uid });
+    collected.set(keyFor(folder, uid), { folder, uid, byServer: true });
 
     const deadline = Date.now() + THREAD_SEARCH_MS;
     const foldersNotSearched = new Set<string>();
 
-    /** Adds the UIDs found to `collected` and returns them, or null if the search was refused. */
-    async function searchIn(f: string, query: SearchObject): Promise<number[] | null> {
+    /**
+     * Adds the UIDs found to `collected` and returns them. Null if the search was
+     * refused, undefined if it could not be tried.
+     */
+    async function searchIn(f: string, query: SearchObject): Promise<number[] | null | undefined> {
       if (Date.now() > deadline) {
         foldersNotSearched.add(f);
-        return [];
+        return undefined;
       }
       let lock;
       try {
@@ -395,12 +418,15 @@ export async function getThread(
         if (client.mailbox && client.mailbox.exists === 0) return [];
         const uids = await client.search(query, { uid: true });
         if (!uids) return null;
-        for (const u of uids) collected.set(keyFor(f, u), { folder: f, uid: u });
+        for (const u of uids) {
+          const key = keyFor(f, u);
+          if (!collected.has(key)) collected.set(key, { folder: f, uid: u, byServer: !!query.threadId });
+        }
         return uids;
       } catch {
         /* folder not accessible — carry on with the others */
         foldersNotSearched.add(f);
-        return [];
+        return undefined;
       } finally {
         lock?.release();
       }
@@ -415,37 +441,92 @@ export async function getThread(
 
     // 2b) References-chain fallback — also runs alongside Gmail to catch edge
     //     cases where a message in the thread sits in a non-indexed label.
-    const [ownId] = messageIds(anchorEnv.envelope?.messageId);
-    const [parentId] = messageIds(anchorEnv.envelope?.inReplyTo);
+    const [ownId] = messageIds([anchorEnv.envelope?.messageId]);
+    const [parentId] = messageIds([anchorEnv.envelope?.inReplyTo]);
     // Every later message cites the first one, so a long chain needs only its ends.
-    const refs = messageIds(...anchorReferences);
+    const refs = messageIds(anchorReferences);
     const seedIds = new Set(
       [ownId, parentId, ...(refs.length > 12 ? [refs[0], ...refs.slice(-11)] : refs)].filter(Boolean),
     );
 
-    // One search per folder covers every id. If the server refuses it, or misses
-    // the anchor's own Message-ID, it can't combine them: ask one by one.
+    // One search per folder covers every id. A folder that refuses it is asked
+    // one by one. If the search misses the anchor's own Message-ID, the server
+    // can't combine them, and every folder is asked one by one.
     const terms: SearchObject[] = [...seedIds].flatMap((id): SearchObject[] => [
       { header: { "message-id": id } },
       { header: { references: id } },
     ]);
+    // Some mail carries its Message-ID without the brackets.
+    terms.push(...[...seedIds].map((id) => ({ header: { "message-id": bare(id) } })));
+    if (ownId && !anchorEnv.envelope?.messageId?.includes("<")) terms.push({ header: { references: bare(ownId) } });
     if (terms.length) {
       let combined = true;
       for (const f of folders) {
         if (combined) {
           const uids = await searchIn(f, terms.length > 1 ? { or: terms } : terms[0]);
+          if (uids === undefined) continue;
           if (uids && (f !== folder || !ownId || uids.includes(uid))) continue;
-          combined = false;
+          if (uids) combined = false;
         }
-        for (const t of terms) if (!(await searchIn(f, t))) foldersNotSearched.add(f);
+        let refused = 0;
+        for (const t of terms) {
+          const uids = await searchIn(f, t);
+          if (uids === undefined) break;
+          if (uids) continue;
+          foldersNotSearched.add(f);
+          if (++refused >= MAX_REFUSALS) break;
+        }
       }
     }
 
-    // 3) Hydrate each entry via the same IMAP connection (no per-message
+    // 3) Look at the headers first: leave out what only contains part of an id
+    //    and second copies in other folders, then keep the anchor and the newest.
+    type Found = { entry: Entry; id?: string; time: number };
+    const found: Found[] = [];
+    const seenIds = new Set<string>();
+    for (const f of folders) {
+      const entries = new Map([...collected.values()].filter((e) => e.folder === f).map((e) => [e.uid, e]));
+      if (f === folder && entries.size === 1 && entries.has(uid)) {
+        // Nothing to look up when only the anchor was found here.
+        entries.clear();
+        found.push({ entry: { folder, uid }, time: Infinity });
+        if (ownId) seenIds.add(ownId);
+      }
+      const uids = [...entries.keys()];
+      if (!uids.length) continue;
+      const lock = await client.getMailboxLock(f);
+      const here: Found[] = [];
+      try {
+        for (let i = 0; i < uids.length; i += 500) {
+          const range = uidRange(uids.slice(i, i + 500));
+          const query = { envelope: true, internalDate: true, headers: ["message-id", "in-reply-to", "references"] };
+          for await (const msg of client.fetch(range, query, { uid: true })) {
+            const entry = entries.get(msg.uid);
+            if (!entry || (!entry.byServer && !namesOneOf(seedIds, msg.headers))) continue;
+            const isAnchor = f === folder && msg.uid === uid;
+            const time = new Date(msg.envelope?.date ?? msg.internalDate ?? 0).getTime() || 0;
+            here.push({ entry, id: messageIds([msg.envelope?.messageId])[0], time: isAnchor ? Infinity : time });
+          }
+        }
+      } finally {
+        lock.release();
+      }
+      // The anchor first: it stays whichever copy is met first.
+      here.sort((a, b) => Number(b.time === Infinity) - Number(a.time === Infinity) || a.entry.uid - b.entry.uid);
+      for (const m of here) {
+        if (m.id && seenIds.has(m.id)) continue;
+        if (m.id) seenIds.add(m.id);
+        found.push(m);
+      }
+    }
+    const truncated = found.length > max;
+    const sliced = found
+      .sort((a, b) => (a.time === b.time ? 0 : b.time - a.time))
+      .slice(0, max)
+      .map((m) => m.entry);
+
+    // 4) Hydrate each entry via the same IMAP connection (no per-message
     //    reconnect). We fetch source once and parse locally.
-    const entries = Array.from(collected.values());
-    const truncated = entries.length > max;
-    const sliced = entries.slice(0, max);
     const messages: ThreadMessage[] = [];
     let cutOff = 0;
     for (const e of sliced) {
@@ -470,17 +551,7 @@ export async function getThread(
       }
     }
 
-    // Deduplicate by Message-ID (same message cross-referenced in multiple
-    // folders, e.g. INBOX + [Gmail]/All Mail) — keep the first occurrence.
-    const seenIds = new Set<string>();
-    const deduped: ThreadMessage[] = [];
-    for (const m of messages) {
-      if (m.messageId && seenIds.has(m.messageId)) continue;
-      if (m.messageId) seenIds.add(m.messageId);
-      deduped.push(m);
-    }
-
-    deduped.sort((a, b) => {
+    messages.sort((a, b) => {
       const da = a.date ? new Date(a.date).getTime() : 0;
       const db = b.date ? new Date(b.date).getTime() : 0;
       return da - db;
@@ -489,7 +560,7 @@ export async function getThread(
     return {
       strategy: threadId ? "gmail-thrid" : "references",
       threadId,
-      messages: deduped,
+      messages,
       truncated,
       foldersNotSearched: [...foldersNotSearched],
     };
