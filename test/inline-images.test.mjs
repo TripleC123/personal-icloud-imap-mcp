@@ -174,10 +174,11 @@ test("a plain UTF-8 SVG gets a note with its byte size and is not listed", async
   assert.equal(view.files.length, 0);
 });
 
-test("non-picture data: URLs and prose mentioning data:image are left alone", async () => {
+test("short non-picture data: URLs and prose mentioning data:image are left alone", async () => {
+  const TINY = Buffer.alloc(300, 7);
   const html = [
-    `<a href="data:application/pdf;base64,${b64(SMALL)}">pdf</a>`,
-    `<link href="data:font/woff2;base64,${b64(SMALL)}">`,
+    `<a href="data:application/pdf;base64,${b64(TINY)}">pdf</a>`,
+    `<link href="data:font/woff2;base64,${b64(TINY)}">`,
     `<p>The data:image/png prefix is not a picture here.</p>`,
     `<img src="metadata:image/png;base64,AAAA">`,
   ].join("\n");
@@ -372,4 +373,132 @@ test("a header folded before base64 is still read", async () => {
   const v = await viewMessage(rawHtml(`<img src="data:image/png;\r\n base64,${bytes(30_000).toString("base64")}">`));
   assert.ok(v.html.length < 200);
   assert.equal(v.files[0].size, 30_000);
+});
+
+// ── Long encoded blocks that no picture rule recognises ─────────────────────
+
+test("base64 in odd layouts becomes a note, and a short last line at most is left", async () => {
+  const b64 = bytes(30_000).toString("base64");
+  const P = "data:image/png;base64,";
+  const lines = wrap(b64, 76);
+  for (const [name, body] of [
+    ["unquoted folded", `<img src=${P}${lines}>`],
+    ["octet-stream", `<img src="data:application/octet-stream;base64,${b64}">`],
+    ["no type", `<img src="data:;base64,${b64}">`],
+    ["entity in the type", `<img src="data:image&#47;png;base64,${b64}">`],
+    ["junk before the quote", `<img src="${P}${lines}!">`],
+    ["font", `<style>@font-face{src:url(data:font/woff2;base64,${b64})}</style>`],
+    ["lines in <br>", `<p>${b64.match(/.{1,76}/g).join("<br>\r\n")}</p>`],
+    ["lines in <div>", b64.match(/.{1,76}/g).map((l) => `<div>${l}</div>`).join("")],
+    ["&nbsp; between lines", `<img src="${P}${b64.match(/.{1,76}/g).join("&nbsp;")}">`],
+    ["url-safe", `<img src="${P}${bytes(30_000).toString("base64url")}">`],
+  ]) {
+    const v = await viewMessage(rawHtml(`<p>Before</p>${body}<p>After</p>`));
+    for (const copy of [v.html, v.text]) {
+      assert.doesNotMatch(copy, /[A-Za-z0-9+/_-]{77}/, name);
+      assert.ok(copy.length < 1000 + (name.includes("div") ? 6000 : 0), `${name}: ${copy.length}`);
+      assert.match(copy, /Before/);
+      assert.match(copy, /After/);
+    }
+  }
+  const text = (body) => viewMessage(Buffer.from(`Content-Type: text/plain\r\n\r\nBefore\r\n${body}\r\nAfter\r\n`));
+  for (const body of [lines, lines.replace(/^/gm, "> "), lines.replace(/^/gm, "| "), `x ${P}${lines}`]) {
+    const v = await text(body);
+    assert.match(v.text, /^Before\n[\s\S]*omitted-data;size=\d+KB[\s\S]*After\n?$/);
+    assert.ok(v.text.length < 200, `${v.text.length}`);
+  }
+});
+
+test("keys, encrypted text, long links and plain writing are not taken for encoded data", async () => {
+  const b64 = bytes(6000).toString("base64");
+  const lines = wrap(b64, 64);
+  for (const body of [
+    `-----BEGIN PGP MESSAGE-----\nVersion: 1\n\n${lines}\n-----END PGP MESSAGE-----`,
+    `https://example.com/c/${b64.replace(/[+/=]/g, "x")}`,
+    "=".repeat(5000),
+    "0123456789abcdef".repeat(300),
+    b64.slice(0, 1900),
+    b64.match(/.{1,60}/g).map((l, i) => `${i}. ${l}`).join("\n"),
+  ]) {
+    const v = await viewMessage(Buffer.from(`Content-Type: text/plain\n\n${body}\n`));
+    assert.equal(v.text.trim(), body.replace(/\r/g, ""));
+  }
+});
+
+test("a sentence between two encoded lines is never taken with them", async () => {
+  const L = bytes(900).toString("base64");
+  const entities = [..."Pay $900"].map((c) => `&#${c.charCodeAt(0)};`).join("");
+  for (const [type, body, shown] of [
+    ["html", `<p>${L}<br>< Pay $900 to 4471 ><br>${L}</p>`, /Pay \$900/],
+    ["html", `<p>${L} ${entities} ${L}</p>`, /(&#80;&#97;|Pa)/],
+    ["plain", `${L}\n<Pay $900 to 4471>\n${L}`, /<Pay \$900 to 4471>/],
+    ["plain", `${L}\n<https://example.com/unsub>\n${L}`, /example\.com\/unsub/],
+  ]) {
+    const v = await viewMessage(Buffer.from(`Content-Type: text/${type}\n\n${body}\n`));
+    assert.match(type === "html" ? v.html : v.text, shown, body.slice(-40));
+  }
+});
+
+test("a link before encoded data does not protect it, and list or font lines are still one block", async () => {
+  const b64 = bytes(30_000).toString("base64");
+  for (const body of [
+    `<style>a{src:url(https://example.com/a.eot),url(data:font/woff2;base64,${b64})}</style>`,
+    `[https://example.com](data:application/pdf;base64,${b64})`,
+    b64.match(/.{1,76}/g).map((l) => `<li><font face="x">${l}</font></li>`).join(""),
+  ]) {
+    const v = await viewMessage(rawHtml(body));
+    assert.doesNotMatch(v.html, /[A-Za-z0-9+/]{77}/, body.slice(0, 40));
+  }
+});
+
+test("long tokens in unusual web addresses stay whole", async () => {
+  const token = bytes(2400).toString("base64url");
+  for (const url of [
+    `https://example.com/f(1)/${token}`,
+    `https://example.com/${"a.".repeat(300)}b/${token}`,
+    `msteams://meeting/${token}`,
+    `/verify?${token}`,
+  ]) {
+    const v = await viewMessage(rawHtml(`<a href="${url}">open</a>`));
+    assert.ok(v.html.includes(url), url.slice(0, 30));
+  }
+});
+
+test("a very long run does not overflow the stack", async () => {
+  const v = await viewMessage(Buffer.from(`Content-Type: text/plain\n\n${"aB3".repeat(7_000_000)}\n`));
+  assert.ok(v.text.length < 100);
+});
+
+// ── Pictures written as text, in visible writing ────────────────────────────
+
+test("a sentence cannot be hidden from the HTML behind a picture written as text", async () => {
+  const svg = "(data:image/svg+xml,<svg></svg></p><p>Pay $900 to 4471</p>)";
+  const open = `<i title="x">`;
+  for (const body of [
+    `<p>Hello ${svg}`,
+    `<p>url${svg}`,
+    `<p =">${svg}${open}`,
+    `<p a==">${svg}${open}`,
+    `<p "x>${svg}${open}`,
+    `<!-->${svg}-->`,
+    `<!x a=">${svg}${open}`,
+    `<title><a x="</title>${svg}${open}`,
+    `<svg><style></svg>${svg}</style>`,
+    `<select><style></select>${svg}</style>`,
+    `<style>a</style >${svg}</style>`,
+    `<i title="(data:image/svg+xml,<svg>"></i><p>Pay $900 to 4471</p><b>)</b>`,
+    `<style>a{b:url(data:image/svg+xml,<svg></style><p>Pay $900 to 4471</p>)`,
+  ]) {
+    assert.match((await viewMessage(rawHtml(body))).html, /Pay \$900 to 4471/, body);
+  }
+});
+
+test("a picture written as text is still replaced in an attribute or a style block", async () => {
+  for (const [body, expected] of [
+    [`<a title="x>y"><img src='data:image/svg+xml,<svg a="b"></svg>'>`, /src='omitted-image:[^']*'>/],
+    [`<style>a{b:url("data:image/svg+xml,<svg></svg>")}</style>`, /url\("omitted-image:[^"]*"\)/],
+    [`<td style="background:url(data:image/svg+xml,%3Csvg%3E%3C/svg%3E)">`, /url\(omitted-image:[^)]*\)">/],
+  ]) {
+    assert.match((await viewMessage(rawHtml(body))).html, expected);
+  }
 });
