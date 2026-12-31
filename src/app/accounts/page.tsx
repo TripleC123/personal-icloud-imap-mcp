@@ -56,7 +56,7 @@ export default async function AccountsPage() {
                   Connect this server to Claude
                 </strong>
                 <span className="muted" style={{ fontSize: 14 }}>
-                  Step-by-step guide for Claude.ai, Claude Desktop and Claude Code.
+                  Step-by-step guide for Claude.
                 </span>
               </div>
               <Link href="/connect" className="btn btn-primary">

@@ -35,7 +35,7 @@ One container, one domain, your server, your keys.
 - 🧪 **Test connection from the list** (IMAP `NOOP` + SMTP `VERIFY`, CalDAV principal-discovery) with per-account status badges and actionable error hints
 - ⚡ **Provider presets** on account creation: Gmail, Outlook / Microsoft 365, iCloud, Yahoo, Fastmail, OVH for email — iCloud, Fastmail, Nextcloud, OVH, Baïkal/generic for calendars
 - ⚠️ **Live port/SSL consistency warnings** — catches the `wrong version number` trap before it happens
-- 🎯 **`/connect` guide** with tabbed, copy-to-clipboard setup instructions for **Claude.ai** (web), **Claude Desktop** and **Claude Code**
+- 🎯 **`/connect` page** with setup steps for Claude and a list of connected apps you can disconnect
 - 🎨 Polished UI: light/dark, hero homepage, status badges, shadows, focus rings
 - 🐳 Ships as a 2-service `docker-compose` (Postgres + app)
 
@@ -137,48 +137,27 @@ App is now available at `http://localhost:3000`.
 
 ### 4. Connect your MCP client
 
-Every signed-in user has a built-in guide at **`/connect`** with tabbed setup instructions
-and copy-to-clipboard snippets for the three major Claude surfaces:
+Every signed-in user has a built-in guide at **`/connect`**.
 
-#### Claude.ai (web)
-
-1. Open **Settings → Connectors → Add custom connector**.
+1. In Claude (web or desktop app), open **Customize → Connectors → Add → Add custom connector**.
 2. Paste `https://<your-domain>/api/mcp`.
-3. Sign in with Clerk in the popup, approve.
+3. Sign in. A page shows the app's name and where it sends you back. Press **Allow** only if you started this yourself.
 
-#### Claude Desktop
+The connector then also works in the Claude phone app, and in Claude Code when you sign in there with the same Claude account.
 
-Merge into `~/Library/Application Support/Claude/claude_desktop_config.json`
-(or the equivalent on Windows/Linux):
+**Only Claude's website and apps can connect.** Connecting Claude Code directly (`claude mcp add`) or through `mcp-remote` is refused, because those send you back to your own computer instead of claude.ai.
 
-```json
-{
-  "mcpServers": {
-    "email-mcp": {
-      "command": "npx",
-      "args": ["-y", "mcp-remote", "https://<your-domain>/api/mcp"]
-    }
-  }
-}
-```
+**New apps are refused unless `ALLOW_REGISTRATION=true`.** Turn it on to add a connector, then off again. Apps already connected are not affected.
 
-Restart the app; the OAuth browser flow launches on first use. Requires Node ≥ 18.
-
-#### Claude Code
-
-```bash
-claude mcp add --transport http email-mcp https://<your-domain>/api/mcp
-```
-
-Then type `/mcp` in a session — the first tool call triggers OAuth.
+**To remove an app's access**, open `/connect` and press **Disconnect**. It loses access from its next request. Download links it already has work for up to 15 minutes. Note the App ID shown there first: to reconnect while registration is off, add the connector again in Claude with **your own OAuth client** and that App ID (no secret). This has not been tried in Claude; turning registration on briefly is the sure way.
 
 #### Under the hood
 
 The client will:
 
 1. `GET /.well-known/oauth-protected-resource` — discover the auth server,
-2. `POST /api/oauth/register` — auto-register itself,
-3. open `/api/oauth/authorize` in a browser — you sign in with Clerk and approve,
+2. `POST /api/oauth/register` — auto-register itself (only while `ALLOW_REGISTRATION=true`),
+3. open `/api/oauth/authorize` in a browser — you sign in with Clerk and press Allow,
 4. `POST /api/oauth/token` — exchange the code for an access token,
 5. call `/api/mcp` with `Authorization: Bearer …`.
 
@@ -309,7 +288,7 @@ mail_accounts(id, user_id, label, email,
 calendar_accounts(id, user_id, label,
                   caldav_url, username, password_enc,
                   default_calendar_url, color, is_default)
-oauth_clients(id, client_secret_hash, redirect_uris[], token_endpoint_auth_method)
+oauth_clients(id, name, client_secret_hash, redirect_uris[], token_endpoint_auth_method)
 oauth_auth_codes(code, client_id, user_id, redirect_uri,
                  code_challenge, code_challenge_method, expires_at, consumed_at)
 oauth_tokens(id, access_token_hash UNIQUE, refresh_token_hash,
@@ -357,6 +336,7 @@ Example:
 - Attachment download URLs are HMAC-SHA256-signed (separate key derived from `MCP_MASTER_KEY`) and expire in 15 minutes. They encode `{userId, accountId, folder, uid, index, exp}` — tampering is rejected in constant time, expired tokens are refused. Files are never written to disk on the MCP server; each request streams directly from IMAP and is garbage-collected after the response.
 - Upload links (`/api/uploads/<token>`) are signed with their own key derived from `MCP_MASTER_KEY`, expire in 10 minutes and work once. Each is bound to one user and one file's SHA-256, so a leaked link can only deliver the exact file it was made for, and gives no access to mail. Bodies are read only after the token checks out, and are cut off at 14 MB. Uploaded files stay in memory for 30 minutes (30 MB per user, 60 MB in all) and are never written to disk or the database.
 - The `/api/mcp` endpoint always returns `WWW-Authenticate: Bearer resource_metadata="…"` on 401, per RFC 9728.
+- Connecting an app always asks first. The approval is signed, tied to the signed-in user and the exact request, and expires in 10 minutes.
 
 ## Out of scope (v1)
 

@@ -1,12 +1,5 @@
 import { NextResponse } from "next/server";
-import {
-  consumeAuthCode,
-  issueTokenPair,
-  loadClient,
-  rotateRefresh,
-  sha256,
-  verifyPkce,
-} from "@/lib/auth/oauth";
+import { exchangeAuthCode, loadClient, refreshTokenPair, sha256 } from "@/lib/auth/oauth";
 
 export const dynamic = "force-dynamic";
 
@@ -77,36 +70,16 @@ export async function POST(req: Request) {
     if (!code || !verifier || !redirectUri) {
       return NextResponse.json({ error: "invalid_request" }, { status: 400 });
     }
-    const consumed = await consumeAuthCode(code);
-    if (!consumed) {
-      return NextResponse.json({ error: "invalid_grant" }, { status: 400 });
-    }
-    if (consumed.clientId !== clientId || consumed.redirectUri !== redirectUri) {
-      return NextResponse.json({ error: "invalid_grant" }, { status: 400 });
-    }
-    if (!verifyPkce(verifier, consumed.codeChallenge, consumed.codeChallengeMethod)) {
-      return NextResponse.json({ error: "invalid_grant", error_description: "bad pkce" }, { status: 400 });
-    }
-    const pair = await issueTokenPair({
-      clientId,
-      userId: consumed.userId,
-      scope: consumed.scope,
-    });
+    const pair = await exchangeAuthCode({ code, clientId, redirectUri, verifier });
+    if (!pair) return NextResponse.json({ error: "invalid_grant" }, { status: 400 });
     return NextResponse.json(pair);
   }
 
   if (grantType === "refresh_token") {
     const refresh = body.refresh_token;
     if (!refresh) return NextResponse.json({ error: "invalid_request" }, { status: 400 });
-    const old = await rotateRefresh(refresh);
-    if (!old || old.clientId !== clientId) {
-      return NextResponse.json({ error: "invalid_grant" }, { status: 400 });
-    }
-    const pair = await issueTokenPair({
-      clientId,
-      userId: old.userId,
-      scope: old.scope,
-    });
+    const pair = await refreshTokenPair(refresh, clientId);
+    if (!pair) return NextResponse.json({ error: "invalid_grant" }, { status: 400 });
     return NextResponse.json(pair);
   }
 
