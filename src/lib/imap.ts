@@ -603,6 +603,24 @@ export interface MoveResult {
   destination: string;
 }
 
+// Without the MOVE extension, imapflow's messageMove copies, ignores a failed
+// copy and erases the originals anyway, so the steps are done here instead.
+async function safeMove(client: ImapFlow, range: string, to: string): Promise<void> {
+  const refused = "not moved: the mail server refused. Check the folder name and space left.";
+  if (client.capabilities.has("MOVE")) {
+    if (!(await client.messageMove(range, to, { uid: true }))) throw new Error(refused);
+    return;
+  }
+  // Without UIDPLUS an expunge would also erase other mail flagged \Deleted.
+  if (!client.capabilities.has("UIDPLUS")) {
+    throw new Error("not moved: this mail server cannot move mail without risking other mail");
+  }
+  if (!(await client.messageCopy(range, to, { uid: true }))) throw new Error(refused);
+  if (!(await client.messageDelete(range, { uid: true }))) {
+    throw new Error("copied, but the originals could not be removed");
+  }
+}
+
 export async function moveMessages(
   acc: AccountLike,
   fromFolder: string,
@@ -612,8 +630,7 @@ export async function moveMessages(
   return withImap(acc, async (client) => {
     const lock = await client.getMailboxLock(fromFolder);
     try {
-      const range = uidRange(uids);
-      await client.messageMove(range, toFolder, { uid: true });
+      await safeMove(client, uidRange(uids), toFolder);
       return { moved: uids.length, sourceUids: uids, destination: toFolder };
     } finally {
       lock.release();
@@ -631,7 +648,9 @@ export async function copyMessages(
     const lock = await client.getMailboxLock(fromFolder);
     try {
       const range = uidRange(uids);
-      await client.messageCopy(range, toFolder, { uid: true });
+      if (!(await client.messageCopy(range, toFolder, { uid: true }))) {
+        throw new Error("not copied: the mail server refused. Check the folder name.");
+      }
       return { moved: uids.length, sourceUids: uids, destination: toFolder };
     } finally {
       lock.release();
@@ -781,7 +800,7 @@ export async function deleteMessages(
     }
     const lock = await client.getMailboxLock(folder);
     try {
-      await client.messageMove(uidRange(uids), trash, { uid: true });
+      await safeMove(client, uidRange(uids), trash);
     } finally {
       lock.release();
     }
@@ -811,7 +830,10 @@ export async function deleteFolder(acc: AccountLike, path: string): Promise<{ pa
   return withImap(acc, async (client) => {
     const all = await client.list();
     const folder = all.find((f) => f.path === path);
-    if (folder?.delimiter && all.some((f) => f.path.startsWith(path + folder.delimiter))) {
+    if (!folder) {
+      throw new Error("not deleted: no folder with exactly that path. See list_folders.");
+    }
+    if (folder.delimiter && all.some((f) => f.path.startsWith(path + folder.delimiter))) {
       throw new Error("not deleted: the folder has folders inside it");
     }
     const { messages } = await client.status(path, { messages: true });

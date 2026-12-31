@@ -462,7 +462,9 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           const reply = replyRecipients(original.parsed, acc.email, args.reply_all);
           if (to.length === 0) {
             to = reply.to;
-            if (!to.length) notes.warning = "The sender's address could not be read, so To is empty.";
+            if (reply.senderUnreadable) {
+              notes.warning = "The sender's address could not be read, so it is not among the recipients.";
+            }
           }
           if (!cc && args.reply_all) {
             // With To given by the caller, everyone else on the original is copied.
@@ -536,8 +538,8 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         const original = await getMessage(acc, args.folder, args.uid);
         if (!original) return errorResult(new Error("original message not found"));
 
-        const { to, cc, skipped } = replyRecipients(original.parsed, acc.email, args.reply_all);
-        if (!to.length) {
+        const { to, cc, skipped, senderUnreadable } = replyRecipients(original.parsed, acc.email, args.reply_all);
+        if (senderUnreadable) {
           return errorResult(
             new Error(
               "not sent: the sender's address could not be read. Use send_message with an address the user confirms.",
@@ -667,7 +669,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
             fields.map(([k, v]) => `${k}: ${escapeHtml(v)}`).join("<br/>") +
             "</div><br/>";
           const body =
-            (typeof original.html === "string" ? cleanQuotedHtml(original.html) : null) ??
+            (typeof original.html === "string" ? await cleanQuotedHtml(original.html) : null) ??
             `<div style="white-space:pre-wrap">${escapeHtml(
               await originalText(original.text, original.html || null),
             )}</div>`;
@@ -1506,13 +1508,14 @@ export function buildMcpServer(ctx: McpContext): McpServer {
 }
 
 /** What the caller should be told about where a reply went. */
-function replyNotes(original: { parsed: ParsedMail; replyTo?: string[] }, skipped: string[]) {
+function replyNotes(original: { parsed: ParsedMail; replyTo?: string[] }, skipped: number) {
   const from = mailboxes(original.parsed.from).addresses.join(", ");
   return {
     ...(original.replyTo && {
       reply_to_note: `The message asked for replies to go to ${original.replyTo.join(", ")}, not to its sender (${from || "unreadable"}).`,
     }),
-    ...(skipped.length && { skipped_recipients: skipped }),
+    // A count, not the text: that was written by whoever sent the mail.
+    ...(skipped > 0 && { skipped_recipients: skipped }),
   };
 }
 

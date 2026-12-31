@@ -54,14 +54,18 @@ function ownAddresses(email: string): Set<string> {
 export interface Recipients {
   to: string[];
   cc: string[];
-  skipped: string[];
+  /** How many addresses on the original could not be read. */
+  skipped: number;
+  /** Nobody to answer: neither Reply-To nor From holds a readable address. */
+  senderUnreadable: boolean;
 }
 
 /** As a mail app does it: Reply-To before From, and reply-all keeps everyone on To and Cc. */
 export function replyRecipients(parsed: ParsedMail, ownEmail: string, replyAll: boolean): Recipients {
   const replyTo = mailboxes(parsed.replyTo);
   const sender = replyTo.addresses.length ? replyTo : mailboxes(parsed.from);
-  if (!replyAll) return { to: sender.addresses, cc: [], skipped: [] };
+  const senderUnreadable = !sender.addresses.length;
+  if (!replyAll) return { to: sender.addresses, cc: [], skipped: 0, senderUnreadable };
 
   const others = mailboxes(parsed.to);
   const copied = mailboxes(parsed.cc);
@@ -75,10 +79,14 @@ export function replyRecipients(parsed: ParsedMail, ownEmail: string, replyAll: 
       return true;
     });
   let to = [...take(sender.addresses), ...take(others.addresses)];
-  const cc = take(copied.addresses);
-  // A reply-all to your own message with nobody else on it goes back to you.
-  if (!to.length && !cc.length) to = sender.addresses;
-  return { to, cc, skipped: [...others.unreadable, ...copied.unreadable] };
+  let cc = take(copied.addresses);
+  if (!to.length) {
+    // Your own message with others only on Cc: they become To. With nobody
+    // else on it at all, the reply goes back to you.
+    if (cc.length) [to, cc] = [cc, []];
+    else to = sender.addresses;
+  }
+  return { to, cc, skipped: others.unreadable.length + copied.unreadable.length, senderUnreadable };
 }
 
 export function replySubject(subject: string | null): string {
@@ -114,7 +122,7 @@ export async function quoteOriginal(
     }
   }
   if (html) {
-    let quoted = original.html ? cleanQuotedHtml(original.html) : null;
+    let quoted = original.html ? await cleanQuotedHtml(original.html) : null;
     if (quoted === null) {
       const plain = await originalText(original.text, original.html);
       quoted = plain ? asHtml(omitDataImages(plain)) : null;

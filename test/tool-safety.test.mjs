@@ -58,7 +58,11 @@ let folders = [];
 let status = { messages: 0 };
 const calls = { messageMove: [], messageDelete: [], mailboxDelete: [], messageFlagsAdd: [], messageFlagsRemove: [] };
 const P = ImapFlow.prototype;
-mock.method(P, "connect", async () => {});
+let capabilities = ["MOVE", "UIDPLUS"];
+let refuse = false;
+mock.method(P, "connect", async function () {
+  this.capabilities = new Map(capabilities.map((c) => [c, true]));
+});
 mock.method(P, "logout", async () => {});
 mock.method(P, "getMailboxLock", async () => ({ release() {} }));
 mock.method(P, "list", async () => folders);
@@ -68,8 +72,15 @@ mock.method(P, "fetch", async function* () {
   yield { uid: 1, seq: 1, flags: new Set(["\\Seen"]), envelope };
 });
 mock.method(P, "fetchOne", async (uid) => ({ uid: Number(uid), source, envelope, flags: new Set() }));
-mock.method(P, "messageMove", async (range, dest) => void calls.messageMove.push({ range, dest }));
-mock.method(P, "messageDelete", async (range) => void calls.messageDelete.push({ range }));
+mock.method(P, "messageMove", async (range, dest) => {
+  calls.messageMove.push({ range, dest });
+  return !refuse && {};
+});
+mock.method(P, "messageCopy", async () => !refuse && {});
+mock.method(P, "messageDelete", async (range) => {
+  calls.messageDelete.push({ range });
+  return true;
+});
 mock.method(P, "mailboxDelete", async (path) => void calls.mailboxDelete.push(path));
 mock.method(P, "messageFlagsAdd", async (range, flags) => void calls.messageFlagsAdd.push({ range, flags }));
 mock.method(P, "messageFlagsRemove", async (range, flags) => void calls.messageFlagsRemove.push({ range, flags }));
@@ -102,6 +113,8 @@ const WITHOUT_TRASH = SPECIAL.filter((f) => f.path !== "Deleted Messages");
 beforeEach(() => {
   folders = SPECIAL;
   status = { messages: 0 };
+  capabilities = ["MOVE", "UIDPLUS"];
+  refuse = false;
   for (const list of Object.values(calls)) list.length = 0;
 });
 
@@ -185,6 +198,33 @@ test("delete_messages moves to Trash and never calls messageDelete", async () =>
   assert.deepEqual(calls.messageMove, [{ range: "1,2", dest: "Deleted Messages" }]);
   assert.equal(calls.messageDelete.length, 0);
 });
+
+for (const [name, args] of [
+  ["delete_messages", { folder: "INBOX", uids: [1] }],
+  ["move_messages", { from_folder: "INBOX", to_folder: "Nope", uids: [1] }],
+]) {
+  test(`${name} never erases when the server refuses or lacks MOVE`, async () => {
+    const run = () => client.callTool({ name, arguments: { account_id: account.id, ...args } });
+    refuse = true;
+    for (const caps of [["MOVE", "UIDPLUS"], ["UIDPLUS"]]) {
+      capabilities = caps;
+      assert.equal((await run()).isError, true, `refused with ${caps}`);
+      assert.equal(calls.messageDelete.length, 0);
+    }
+
+    refuse = false;
+    capabilities = [];
+    assert.equal((await run()).isError, true, "no MOVE and no UIDPLUS");
+    assert.equal(calls.messageDelete.length, 0);
+
+    // Copy first, and only then remove exactly those messages.
+    capabilities = ["UIDPLUS"];
+    calls.messageMove.length = 0;
+    assert.equal((await run()).isError, undefined);
+    assert.equal(calls.messageMove.length, 0);
+    assert.equal(calls.messageDelete.length, 1);
+  });
+}
 
 // ── delete_folder: only empty leaf folders ─────────────────────────────────
 

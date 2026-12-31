@@ -225,8 +225,8 @@ test("reply-all keeps named Cc people, group members and To people; drops self a
   assert.deepEqual(r.to, ["ann@example.com", "t1@example.com", "t2@example.com", "bob@example.com"]);
   assert.deepEqual(r.cc, ["c1@example.com", "c2@example.com", "c3@example.com"]);
   // mailparser labels the unreadable entry with its display text.
-  assert.equal(r.skipped_recipients.length, 1);
-  assert.match(r.skipped_recipients[0], /^Zed/);
+  // A count only: the unreadable text was written by the sender.
+  assert.equal(r.skipped_recipients, 1);
 
   const p = await outgoing(sent[0]);
   assert.deepEqual(addrs(p.to), r.to);
@@ -305,21 +305,35 @@ test("forward_message strips forms from the quoted HTML", async () => {
   assert.doesNotMatch(p.html, /<input/i);
 });
 
-test("a 20000-deep HTML original falls back to text quickly in reply and forward", async () => {
+test("a 20000-deep HTML original is cut off and replaced in reply and forward", { timeout: 60_000 }, async () => {
   let t = Date.now();
   await call("reply_message", { uid: 15, body_html: "<p>ok</p>" });
-  assert.ok(Date.now() - t < 5000, "reply_message html");
+  assert.ok(Date.now() - t < 9000, "reply_message html");
   assert.match((await outgoing(sent[0])).html, /could not be converted/);
 
   t = Date.now();
   await call("reply_message", { uid: 15, body_text: "ok" });
-  assert.ok(Date.now() - t < 5000, "reply_message text");
+  assert.ok(Date.now() - t < 9000, "reply_message text");
   assert.match((await outgoing(sent[1])).text, /could not be converted/);
 
   t = Date.now();
   await call("forward_message", { uid: 15, folder: "INBOX", to: ["friend@example.com"] });
-  assert.ok(Date.now() - t < 5000, "forward_message");
+  assert.ok(Date.now() - t < 9000, "forward_message");
   const f = await outgoing(sent[2]);
   assert.match(f.html, /could not be converted/);
   assert.doesNotMatch(f.html, /<div><div><div>/);
+});
+
+test("HTML that would stall the cleaner is stopped, and the server stays responsive", { timeout: 30_000 }, async () => {
+  const { cleanQuotedHtml } = await import("@/lib/quote");
+  const stall = "<p>" + Array.from({ length: 400 }, (_, i) => `<b id=${i}>`).join("") + "<p>x".repeat(1000);
+  let ticks = 0;
+  const tick = setInterval(() => ticks++, 100);
+  const t = Date.now();
+  assert.equal(await cleanQuotedHtml(stall), null);
+  clearInterval(tick);
+  assert.ok(Date.now() - t < 9000, "cut off");
+  assert.ok(ticks > 20, `main thread kept running (${ticks})`);
+  assert.equal(await cleanQuotedHtml("x".repeat(1_000_001)), null);
+  assert.equal(await cleanQuotedHtml("<p onclick=x>hi<script>x</script>"), "<p>hi</p>");
 });

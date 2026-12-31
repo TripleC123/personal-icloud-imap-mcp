@@ -1,102 +1,59 @@
 // Text and HTML taken from someone else's mail, made safe to send on in a reply
 // or forward. The sender wrote it, so nothing here may trust its shape.
 
-import { simpleParser } from "mailparser";
-import DOMPurify from "isomorphic-dompurify";
+import { Worker } from "node:worker_threads";
 
-// The HTML cleaner runs on the server's only thread and slows down sharply as
-// tags nest, so anything past these limits is quoted as plain text instead.
 const MAX_MARKUP = 1_000_000;
-const MAX_DEPTH = 500;
-const MAX_TAGS = 20_000;
+const TIME_LIMIT_MS = 5_000;
 
-const VOID = new Set(
-  "area base br col embed hr img input link meta source track wbr param".split(" "),
-);
-// Closed by the next one of their kind, so they do not pile up when left open.
-const SELF_ENDING = new Set("p li tr td th tbody thead tfoot option dt dd".split(" "));
-const RAW_TEXT = new Set("style script textarea title xmp".split(" "));
-
-/** Whether the markup is small and shallow enough to hand to the HTML cleaner. One pass. */
-export function cleanable(html: string): boolean {
-  if (html.replace(/data:[^"'\s>)]*/gi, "").length > MAX_MARKUP) return false;
-  const lower = html.toLowerCase();
-  const open = new Map<string, number>();
-  let depth = 0;
-  let tags = 0;
-  let i = lower.indexOf("<");
-  while (i !== -1) {
-    if (lower.startsWith("<!--", i)) {
-      const end = lower.indexOf("-->", i + 4);
-      if (end === -1) break;
-      i = lower.indexOf("<", end + 3);
-      continue;
-    }
-    const closing = lower[i + 1] === "/";
-    let j = i + (closing ? 2 : 1);
-    if (!/[a-z]/.test(lower[j] ?? "")) {
-      i = lower.indexOf("<", i + 1);
-      continue;
-    }
-    const start = j;
-    while (j < lower.length && !/[\s/>]/.test(lower[j])) j++;
-    const name = lower.slice(start, j);
-    // To the end of the tag, stepping over quoted attribute values.
-    let afterEquals = false;
-    while (j < lower.length && lower[j] !== ">") {
-      const c = lower[j];
-      if (afterEquals && (c === '"' || c === "'")) {
-        const end = lower.indexOf(c, j + 1);
-        j = end === -1 ? lower.length : end + 1;
-        afterEquals = false;
-        continue;
-      }
-      if (c === "=") afterEquals = true;
-      else if (!/\s/.test(c)) afterEquals = false;
-      j++;
-    }
-    if (closing) {
-      const n = open.get(name) ?? 0;
-      if (n > 0) {
-        open.set(name, n - 1);
-        depth--;
-      }
-    } else {
-      if (++tags > MAX_TAGS) return false;
-      if (!VOID.has(name) && !SELF_ENDING.has(name)) {
-        open.set(name, (open.get(name) ?? 0) + 1);
-        if (++depth > MAX_DEPTH) return false;
-      }
-      if (RAW_TEXT.has(name)) {
-        const end = lower.indexOf(`</${name}`, j);
-        if (end === -1) break;
-        i = end;
-        continue;
-      }
-    }
-    i = lower.indexOf("<", j);
+// Crafted HTML can keep a parser busy for minutes or blow its stack, and no
+// check on the input catches every way of doing it. So the work runs on its own
+// thread, which is stopped when it takes too long.
+const WORKER = `
+const { parentPort, workerData } = require("node:worker_threads");
+(async () => {
+  const { job, html } = workerData;
+  if (job === "clean") {
+    const DOMPurify = require("isomorphic-dompurify");
+    return DOMPurify.sanitize(html, {
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ["style", "form", "input", "button", "select", "textarea", "option", "dialog", "audio", "video"],
+    });
   }
-  return true;
+  const { simpleParser } = require("mailparser");
+  const body = Buffer.from(html, "utf8").toString("base64").replace(/.{76}/g, "$&\\r\\n");
+  const parsed = await simpleParser("Content-Type: text/html; charset=utf-8\\r\\nContent-Transfer-Encoding: base64\\r\\n\\r\\n" + body);
+  return parsed.text || "";
+})().then((out) => parentPort.postMessage(out));
+`;
+
+/** The result, or null if the HTML is too large, too slow or breaks the parser. */
+function inWorker(job: "clean" | "text", html: string): Promise<string | null> {
+  if (html.replace(/data:[^"'\s>)]*/gi, "").length > MAX_MARKUP) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const worker = new Worker(WORKER, {
+      eval: true,
+      workerData: { job, html },
+      resourceLimits: { maxOldGenerationSizeMb: 256 },
+    });
+    const done = (result: string | null) => {
+      clearTimeout(timer);
+      void worker.terminate();
+      resolve(result);
+    };
+    const timer = setTimeout(() => done(null), TIME_LIMIT_MS);
+    worker.once("message", done);
+    worker.once("error", (err) => {
+      console.error("quoting failed:", err);
+      done(null);
+    });
+    worker.once("exit", () => done(null));
+  });
 }
 
-/** The original's HTML without scripts, forms or styles, or null if it is too complex to clean. */
-export function cleanQuotedHtml(html: string): string | null {
-  if (!cleanable(html)) return null;
-  return DOMPurify.sanitize(html, {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: [
-      "style",
-      "form",
-      "input",
-      "button",
-      "select",
-      "textarea",
-      "option",
-      "dialog",
-      "audio",
-      "video",
-    ],
-  });
+/** The original's HTML without scripts, forms or styles, or null if it could not be cleaned. */
+export function cleanQuotedHtml(html: string): Promise<string | null> {
+  return inWorker("clean", html);
 }
 
 const UNQUOTABLE = "[The original message could not be converted to text.]";
@@ -105,10 +62,6 @@ const UNQUOTABLE = "[The original message could not be converted to text.]";
 export async function originalText(text: string | null | undefined, html: string | null | undefined): Promise<string> {
   if (text?.trim()) return text;
   if (!html) return "";
-  if (!cleanable(html)) return UNQUOTABLE;
-  const body = Buffer.from(html, "utf8").toString("base64").replace(/.{76}/g, "$&\r\n");
-  const parsed = await simpleParser(
-    `Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${body}`,
-  );
-  return parsed.text?.trim() ? parsed.text : UNQUOTABLE;
+  const converted = await inWorker("text", html);
+  return converted?.trim() ? converted : UNQUOTABLE;
 }
