@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import vm from "node:vm";
+import ICAL from "ical.js";
 
 // Anyone who can put an event on a calendar chooses its repeat rule, timezone
 // and duration, and ical.js can loop for ever on each of them, inside one call.
@@ -9,11 +10,11 @@ import vm from "node:vm";
 
 /** Longest that the server may be held up in one go. Ordinary events take a few ms. */
 const STEP_MS = 500;
-/** All steps of one event. */
+/** Processor time for all steps of one event, so a busy machine does not count against it. */
 const EVENT_MS = 3_000;
 /** All events of one request. */
 const REQUEST_MS = 45_000;
-/** Left out next time, if there were too many events to finish. */
+/** Processor time. Slower ones are left out next time, if there were too many events to finish. */
 const SLOW_MS = 300;
 /** How long a job should run before it lets the server do something else. */
 const SLICE_MS = 20;
@@ -29,12 +30,23 @@ export function within<T>(ms: number, job: () => T): T {
   try {
     return script.runInContext(context, { timeout: ms });
   } catch (e) {
-    if ((e as NodeJS.ErrnoException)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") throw new TooSlow();
+    if ((e as NodeJS.ErrnoException)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+      clearCaches();
+      throw new TooSlow();
+    }
     throw e;
   } finally {
     context.job = null;
   }
 }
+
+// ical.js remembers the weekday of every date it ever passed, for good.
+function clearCaches() {
+  ICAL.Time._dowCache = {};
+  ICAL.Time._wnCache = {};
+}
+
+export const digest = (text: string) => createHash("sha256").update(text).digest("base64");
 
 class TooSlow extends Error {
   constructor() {
@@ -69,13 +81,22 @@ export class EventReader {
   private spent = 0;
   private slow: string[] = [];
 
+  /** `strict`: for a caller that must rather fail than miss a broken event. */
+  constructor(readonly strict = false) {}
+
   /**
    * The result of `job`, or undefined if it failed or took too long. A long job
    * should `yield` whenever `slices` says so. `source` is what the outcome
-   * depends on; `name` is for the log; null keeps a failure out of it.
+   * depends on; `name` is for the log; null keeps a failure out of it. With
+   * `strict`, an error is thrown on, but taking too long still is not one.
    */
-  async read<T>(source: string, name: string | null, job: () => Generator<void, T> | T): Promise<T | undefined> {
-    const id = createHash("sha256").update(source).digest("base64");
+  async read<T>(
+    source: string,
+    name: string | null,
+    job: () => Generator<void, T> | T,
+    strict = false,
+  ): Promise<T | undefined> {
+    const id = digest(source);
     if ((remembered.get(id) ?? 0) > Date.now()) return this.skip(name, "it took too long before", true);
     let steps: Generator<void, T> | undefined;
     for (let spent = 0; ; ) {
@@ -102,14 +123,17 @@ export class EventReader {
       } catch (e) {
         failure = e;
       }
-      const took = performance.now() - from;
-      spent += took;
-      this.spent += took;
+      const { user, system } = process.cpuUsage(cpu);
+      const used = (user + system) / 1000;
+      spent += used;
+      this.spent += performance.now() - from;
+      if (spent > SLOW_MS) clearCaches();
+      const stopped = failure instanceof TooSlow;
       if (!failure && !done && spent > EVENT_MS) failure = new TooSlow();
       if (failure) {
-        // Not if the machine hardly ran this at all: the event may be fine.
-        const { user, system } = process.cpuUsage(cpu);
-        if (failure instanceof TooSlow && (user + system) / 1000 > took / 10) remember(id);
+        if (strict && !(failure instanceof TooSlow)) throw failure;
+        // Not if the machine hardly ran this step at all: the event may be fine.
+        if (failure instanceof TooSlow && (!stopped || used > STEP_MS / 5)) remember(id);
         return this.skip(name, failure instanceof Error ? failure.message : String(failure), failure instanceof TooSlow);
       }
       if (done) {

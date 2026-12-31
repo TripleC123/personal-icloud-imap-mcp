@@ -96,7 +96,9 @@ async function inChild({ files = [], nearby = [], feeds = {}, calls }) {
   }
   beat();
   clearInterval(timer);
-  return { results, warnings, puts, stall };
+  const { default: ICAL } = await import("ical.js");
+  const cached = Object.keys(ICAL.Time._dowCache).length + Object.keys(ICAL.Time._wnCache).length;
+  return { results, warnings, puts, stall, cached };
 }
 
 function read(input) {
@@ -116,7 +118,8 @@ function read(input) {
       if (answer.error) reject(new Error(answer.error));
       else resolve(answer);
     });
-    child.once("exit", (code, signal) => {
+    // Not "exit", which can come before the answer.
+    child.once("close", (code, signal) => {
       clearTimeout(timer);
       reject(new Error(`the server stopped (${code ?? signal})`));
     });
@@ -221,6 +224,85 @@ function defineTests() {
       assert.deepEqual(r.value.occurrences.map((o) => o.uid).sort(), ["a", "b", "single"]);
       assert.equal(r.value.occurrences.find((o) => o.uid === "b").start, "2027-01-05T16:00:00.000Z");
       assert.equal(r.value.errors.length, 1);
+    });
+  });
+
+  describe("a stopped event leaves nothing behind", { concurrency: 3 }, () => {
+    const office = [
+      "BEGIN:VTIMEZONE", "TZID:Office",
+      "BEGIN:DAYLIGHT", "TZOFFSETFROM:-0600", "TZOFFSETTO:-0500", "DTSTART:20070311T020000", "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU", "END:DAYLIGHT",
+      "BEGIN:STANDARD", "TZOFFSETFROM:-0500", "TZOFFSETTO:-0600", "DTSTART:20071104T020000", "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU", "END:STANDARD",
+      "END:VTIMEZONE",
+    ];
+
+    test("a feed's own timezone still gives the right time to the next events", async () => {
+      // The next repeat is a million years away, and so are the clock changes to work out.
+      const far = [...inZone("far", "Office").slice(0, -1), "RRULE:FREQ=YEARLY;INTERVAL=1000000", "END:VEVENT"];
+      const weekly = [...inZone("weekly", "Office").slice(0, -1), "RRULE:FREQ=WEEKLY", "END:VEVENT"];
+      const { results: [r] } = await read({ feeds: { shifts: cal(office, far, inZone("plain", "Office"), weekly) }, calls: [["feed", window]] });
+      assert.deepEqual(starts(r.value.occurrences), [["plain", "2027-01-05T16:00:00.000Z"], ["weekly", "2027-01-05T16:00:00.000Z"]]);
+      assert.equal(r.value.errors.length, 1);
+    });
+
+    test("ical.js's date caches are cleared", async () => {
+      const files = [1, 2, 3].map((i) => cal(repeating(`bad${i}`, `FREQ=DAILY;BYDAY=${["MO", "TU", "WE"][i - 1]};BYMONTH=2;BYMONTHDAY=30`)));
+      const { cached } = await read({ files, calls: [["list", window]] });
+      assert.ok(cached < 5_000, `${cached} dates kept`);
+    });
+
+    test("another feed's event that differs only in an override or timezone is not skipped", async () => {
+      const weekly = (uid) => [...inZone(uid, "Office").slice(0, -1), "RRULE:FREQ=WEEKLY", "END:VEVENT"];
+      const endless = vevent("same", "RECURRENCE-ID;TZID=Office:20270105T100000", "DTSTART;TZID=Office:20270105T100000", "DURATION:P999999999999999W");
+      const other = zone("Office", "FREQ=MONTHLY;BYMONTHDAY=1");
+      const { results: [r] } = await read({
+        feeds: { bad: cal(office, weekly("same"), endless), good: cal(office, weekly("same")), third: cal(other, weekly("same")) },
+        calls: [["feed", window]],
+      });
+      assert.deepEqual(r.value.occurrences.map((o) => o.calendar), ["good", "third"]);
+    });
+
+    test("a busy machine does not make an ordinary event count as too slow", async (t) => {
+      const { EventReader } = await import("@/lib/event-reader");
+      t.mock.method(process, "cpuUsage", () => ({ user: 0, system: 0 }));
+      t.mock.method(console, "warn", () => {});
+      const spin = (ms) => {
+        for (const until = performance.now() + ms; performance.now() < until; );
+      };
+      function* waiting() {
+        for (let i = 0; i < 35; i++) {
+          spin(100);
+          yield;
+        }
+        return "read";
+      }
+      assert.equal(await new EventReader().read("many steps", "e", waiting), "read");
+      assert.equal(await new EventReader().read("one step", "e", () => spin(700)), undefined);
+      assert.equal(await new EventReader().read("one step", "e", () => "read"), "read");
+    });
+  });
+
+  describe("find_free_slots fails rather than show a broken event as free", { concurrency: 3 }, () => {
+    const change = (...lines) => vevent("weekly", "RECURRENCE-ID:20270105T100000Z", ...lines);
+    const broken = {
+      "an override without a start": cal(repeating("weekly", "FREQ=WEEKLY"), change()),
+      "an override with a garbage start": cal(repeating("weekly", "FREQ=WEEKLY"), change("DTSTART;VALUE=TEXT:soon", "DTEND:20270105T110000Z")),
+      "a rule that ical.js rejects": cal(repeating("weekly", "FREQ=MONTHLY;BYDAY=6MO")),
+    };
+    for (const [what, ics] of Object.entries(broken)) {
+      test(what, async () => {
+        const { results: [free, list] } = await read({ files: [ics, cal(good)], calls: [["free", window], ["list", window]] });
+        assert.ok(free.error, JSON.stringify(free.value));
+        assert.deepEqual(starts(list.value.occurrences), [["good", GOOD_START]]);
+      });
+    }
+
+    test("but not for one that the server did not list, or a broken end after the window", async () => {
+      const { results: [r] } = await read({
+        files: [cal(good), cal(vevent("later", "DTSTART:20280105T100000Z", "DTEND;VALUE=TEXT:soon", "RRULE:FREQ=WEEKLY"))],
+        nearby: [broken["an override without a start"]],
+        calls: [["free", window]],
+      });
+      assert.equal(r.value?.length, 2, r.error);
     });
   });
 

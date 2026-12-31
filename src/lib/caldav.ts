@@ -399,7 +399,7 @@ async function readEvent(
   calendarUrl: string,
 ): Promise<NormalizedEvent | null> {
   const source = String(obj.data);
-  const event = await reader.read(source, obj.url, () => normalizeFromObject(obj, calendarUrl));
+  const event = await reader.read(source, obj.url, () => normalizeFromObject(obj, calendarUrl), reader.strict);
   if (event !== undefined) return event;
   return (await reader.read(`no times\n${source}`, obj.url, () => normalizeFromObject(obj, calendarUrl, false))) ?? null;
 }
@@ -495,10 +495,14 @@ function* expandOccurrences(
   // Slots that end days before the window need no exact times, which are slow to
   // work out. The two days leave room for any timezone. An override for all
   // later slots can move them anywhere, so then none are skipped.
-  const skipBefore =
-    event.rangeExceptions.length > 0
-      ? -Infinity
-      : rangeStart.getTime() - Math.max(0, event.duration.toSeconds()) * 1000 - 2 * 86_400_000;
+  let skipBefore = -Infinity;
+  try {
+    if (event.rangeExceptions.length === 0) {
+      skipBefore = rangeStart.getTime() - Math.max(0, event.duration.toSeconds()) * 1000 - 2 * 86_400_000;
+    }
+  } catch {
+    // A broken end only matters if there is an occurrence before the window ends.
+  }
 
   const iterator = event.iterator();
   let next = iterator.next();
@@ -572,10 +576,14 @@ const readOccurrences = (
   reader: EventReader,
   o: DAVCalendarObject,
   opts: ListEventsOptions,
+  strict: boolean,
   onOverride?: () => void,
 ) =>
-  reader.read(`repeats\n${o.data}`, o.url, () =>
-    expandOccurrences(o, opts.calendarUrl, opts.timeMin, opts.timeMax, onOverride),
+  reader.read(
+    `repeats\n${o.data}`,
+    o.url,
+    () => expandOccurrences(o, opts.calendarUrl, opts.timeMin, opts.timeMax, onOverride),
+    strict,
   );
 
 // iCloud leaves a repeating event out when the window holds only the new time of
@@ -615,7 +623,8 @@ async function fetchMovedIntoWindow(
     // Unmoved occurrences alone are no reason to overrule the server, which
     // may read all-day dates in another timezone than we do.
     let overridden = false;
-    const occurrences = await readOccurrences(reader, object, opts, () => {
+    // Never strict: the server did not list this event, so it must not fail the query.
+    const occurrences = await readOccurrences(reader, object, opts, false, () => {
       overridden = true;
     });
     // One that takes too long may be in the window, so it is listed without
@@ -648,7 +657,7 @@ export async function listEvents(
     if (!opts.expandRecurring) return { events };
     const occurrences: ExpandedOccurrence[] = [];
     for (const o of objects) {
-      occurrences.push(...((await readOccurrences(reader, o, opts)) ?? []));
+      occurrences.push(...((await readOccurrences(reader, o, opts, reader.strict)) ?? []));
     }
     for (const m of moved) occurrences.push(...m.occurrences);
     return { events, occurrences };
@@ -1184,7 +1193,8 @@ export async function findFreeSlots(
   opts: FindFreeSlotsOptions,
 ): Promise<FreeSlot[]> {
   const busy: BusyInterval[] = [];
-  const reader = new EventReader(); // one time limit for all calendars
+  // One time limit for all calendars. Strict, as a missed event would look free.
+  const reader = new EventReader(true);
   for (const url of opts.calendarUrls) {
     const { occurrences } = await listEvents(acc, {
       calendarUrl: url,

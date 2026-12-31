@@ -1,6 +1,6 @@
 import ICAL from "ical.js";
 import { isValidIanaTz, localPartsToUtc, utcToLocalParts } from "@/lib/caldav-tz";
-import { EventReader, slices, within } from "@/lib/event-reader";
+import { digest, EventReader, slices, within } from "@/lib/event-reader";
 
 // Read-only access to subscribed calendars (iCalendar feeds such as a
 // webcal:// link). CalDAV servers like iCloud do not expose subscribed
@@ -187,6 +187,17 @@ export async function occurrencesFromIcs(
     if (!usable) root.removeSubcomponent(vtz);
   }
 
+  const zones = root.getAllSubcomponents("vtimezone");
+  const zoneSource = digest(zones.map(sourceOf).join(""));
+  // The events share these. One that was stopped can leave a zone with half of
+  // its clock changes, and the next event an hour off, so then start afresh.
+  const resetZones = () => {
+    for (const vtz of zones) {
+      const zone = root.getTimeZoneByID(String(vtz.getFirstPropertyValue("tzid")));
+      if (zone) zone.fromData(zone.component);
+    }
+  };
+
   const masters = new Map<string, ICAL.Component>();
   const exceptions = new Map<string, ICAL.Component[]>();
   const loose: ICAL.Component[] = [];
@@ -292,8 +303,13 @@ export async function occurrencesFromIcs(
       for (const { job } of group) yield* job();
       return true;
     };
-    const ok = await reader.read(group.map((i) => sourceOf(i.ve)).join(""), name, all);
-    if (!ok) out.length = before;
+    // All that the outcome depends on, so that another feed's event is not taken for this one.
+    const source = group.flatMap((i) => [i.ve, ...(exceptions.get(i.uid) ?? [])]).map(sourceOf);
+    const ok = await reader.read(zoneSource + source.join(""), name, all);
+    if (!ok) {
+      out.length = before;
+      resetZones();
+    }
     return ok;
   };
   const repeats = (i: Item) => i.ve.hasProperty("rrule") || i.ve.hasProperty("rdate");
