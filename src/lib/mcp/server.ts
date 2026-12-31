@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
+import type { AddressObject, ParsedMail } from "mailparser";
 import { z } from "zod";
 import type { McpContext } from "./context";
 import {
@@ -26,7 +26,8 @@ import {
   setMessageFlags,
 } from "@/lib/imap";
 import type { OutgoingAttachment } from "@/lib/smtp";
-import { cleanQuotedHtml, originalText } from "@/lib/quote";
+import { parseMail } from "@/lib/parse-mail";
+import { cleanQuotedHtml, originalText, UNQUOTABLE } from "@/lib/quote";
 import { mailboxes, quoteOriginal, replyRecipients, replySubject } from "@/lib/reply";
 import { TOOL_HINTS } from "@/lib/mcp/annotations";
 import { escapeHtml, sanitizeSignatureHtml, saveDraft, sendMail } from "@/lib/smtp";
@@ -72,7 +73,7 @@ function attachmentDownloadUrl(
 }
 
 const PICTURE_NOTE =
-  "Pictures embedded in the body appear as `omitted-image:…` notes; where a note has `attachment=N`, fetch it with get_attachment.";
+  "Pictures embedded in the body appear as `omitted-image:…` notes; where a note has `attachment=N`, fetch it with get_attachment. Other long blocks of encoded data appear as `omitted-data;size=…`.";
 
 const attachmentSchema = z.object({
   filename: z
@@ -625,7 +626,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         if (!source) return errorResult(new Error("original message not found"));
         // keepCidLinks: leave cid: references in the HTML so they resolve
         // against the re-attached inline parts instead of data: URIs.
-        const original = await simpleParser(source, { keepCidLinks: true });
+        const original = await parseMail(source, { keepCidLinks: true, text: args.mode === "inline" });
 
         const subject = forwardSubject(original.subject);
         const signature =
@@ -642,40 +643,40 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         let text: string | undefined;
         let html: string | undefined;
         let attachments: OutgoingAttachment[];
+        const asFile: OutgoingAttachment = {
+          filename: emlFilename(original.subject),
+          content: source,
+          contentType: "message/rfc822",
+        };
 
         if (args.mode === "attachment") {
           text = args.comment_text;
           html = headHtml || undefined;
-          attachments = [
-            {
-              filename: emlFilename(original.subject),
-              content: source,
-              contentType: "message/rfc822",
-            },
-          ];
+          attachments = [asFile];
         } else {
           const fields = forwardHeaderFields(original);
+          const plain = await originalText(original.text, original.html || null);
           text = [
             args.comment_text ?? "",
             "",
             FORWARD_SEPARATOR,
             ...fields.map(([k, v]) => `${k}: ${v}`),
             "",
-            await originalText(original.text, original.html || null),
+            plain,
           ].join("\n");
 
           const block =
             `<div>${FORWARD_SEPARATOR}<br/>` +
             fields.map(([k, v]) => `${k}: ${escapeHtml(v)}`).join("<br/>") +
             "</div><br/>";
-          const body =
-            (typeof original.html === "string" ? await cleanQuotedHtml(original.html) : null) ??
-            `<div style="white-space:pre-wrap">${escapeHtml(
-              await originalText(original.text, original.html || null),
-            )}</div>`;
+          const cleaned = typeof original.html === "string" ? await cleanQuotedHtml(original.html) : null;
+          const body = cleaned ?? `<div style="white-space:pre-wrap">${escapeHtml(plain)}</div>`;
           html = `${headHtml ? `${headHtml}<br/><br/>` : ""}${block}${body}`;
 
-          attachments = (original.attachments ?? []).map((a, i) => ({
+          // When no copy of the body could be made, the whole original goes along
+          // as a file, its attachments inside, so that nothing is lost.
+          const lost = cleaned === null && plain === UNQUOTABLE;
+          attachments = lost ? [asFile] : (original.attachments ?? []).map((a, i) => ({
             filename: a.filename ?? `attachment-${i + 1}`,
             content: Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content as Uint8Array),
             contentType: a.contentType,

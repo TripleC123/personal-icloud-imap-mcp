@@ -1,8 +1,9 @@
 import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
-import { simpleParser, type ParsedMail } from "mailparser";
+import type { ParsedMail } from "mailparser";
 import { differentReplyTo } from "./reply";
 import { decrypt } from "@/lib/crypto";
 import { viewMessage } from "@/lib/inline-images";
+import { parseMail } from "@/lib/parse-mail";
 import { assertKnownHost } from "@/lib/known-hosts";
 import type { MailAccount } from "@/lib/db/schema";
 
@@ -237,7 +238,7 @@ export async function getMessage(
     try {
       const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true });
       if (!msg || !msg.source) return null;
-      const parsed: ParsedMail = await simpleParser(msg.source);
+      const parsed: ParsedMail = await parseMail(msg.source);
       const fields = messageFields(
         msg.uid,
         parsed,
@@ -360,7 +361,7 @@ export async function getThread(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         threadId = (anchorEnv as any)?.threadId ?? null;
         if (anchorEnv?.source) {
-          const parsed = await simpleParser(anchorEnv.source);
+          const parsed = await parseMail(anchorEnv.source, { keepCidLinks: true, text: false });
           anchorReferences = Array.isArray(parsed.references)
             ? parsed.references
             : parsed.references
@@ -446,6 +447,7 @@ export async function getThread(
     const truncated = entries.length > max;
     const sliced = entries.slice(0, max);
     const messages: ThreadMessage[] = [];
+    let cutOff = 0;
     for (const e of sliced) {
       const lock = await client.getMailboxLock(e.folder);
       try {
@@ -456,7 +458,9 @@ export async function getThread(
         );
         const msg = fetched || null;
         if (!msg?.source) continue;
-        const view = await viewMessage(msg.source);
+        // A thread full of slow messages must not add up to minutes.
+        const view = await viewMessage(msg.source, cutOff >= 3);
+        if (view.parsed.textCutOff) cutOff++;
         messages.push({
           folder: e.folder,
           ...messageFields(msg.uid, view.parsed, view.html, view.text, view.files),

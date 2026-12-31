@@ -3,7 +3,8 @@
 // from the untouched original.
 
 import { createHash } from "node:crypto";
-import { simpleParser, type ParsedMail } from "mailparser";
+import { hiddenEnds } from "./html-values";
+import { parseMail, type Mail } from "./parse-mail";
 
 /** An unlisted picture this small gets a note but no place in the attachments. */
 const LIST_OVER_BYTES = 20 * 1024;
@@ -18,7 +19,7 @@ export interface MessageFile {
 }
 
 export interface MessageView {
-  parsed: ParsedMail;
+  parsed: Mail;
   html: string | null;
   text: string | null;
   /** The real attachments in their usual order, then pictures written into the body. */
@@ -139,6 +140,7 @@ function decodeText(payload: string, isHtml: boolean): Buffer {
 
 function replaceDataImages(s: string, isHtml: boolean, onImage: OnImage): string {
   const out: string[] = [];
+  const hiddenEnd = isHtml ? hiddenEnds(s) : null;
   let done = 0;
   START.lastIndex = 0;
   for (let m = START.exec(s); m; m = START.exec(s)) {
@@ -162,6 +164,9 @@ function replaceDataImages(s: string, isHtml: boolean, onImage: OnImage): string
       const found = type === "image/svg+xml" ? svgEnd(s, start, from) : null;
       START.lastIndex = next; // svgEnd moved it
       if (found === null) continue;
+      // A picture written out as text could hold a sentence, so in HTML it goes
+      // only where the reader never sees it.
+      if (hiddenEnd && found > (hiddenEnd(start) ?? -1)) continue;
       end = found;
     }
     START.lastIndex = end;
@@ -188,6 +193,57 @@ function note(contentType: string, size: number, index?: number): string {
   return `omitted-image:${contentType};size=${sizeLabel(size)}${where}`;
 }
 
+// Longer runs come in several matches: one huge match would overflow the stack.
+const LONG_RUN = /[a-z0-9+/=_-]{40,20000}/gi;
+const ENCODED_MIN = 2000;
+
+// What may stand between two lines of one encoded block: line ends, quoting, tags.
+function isGap(between: string): boolean {
+  return between.length <= 200 && /^[\s>|\\]*$/.test(between.replace(/<[^<>]*>|&(?:nbsp|gt|#\d+);/g, ""));
+}
+
+/**
+ * The safety net under the pictures: any other long block of base64, in one run
+ * or in lines of equal length. Keys and signed or encrypted text stay, and so do
+ * long web addresses.
+ */
+function omitEncoded(s: string): string {
+  const runs = [...s.matchAll(LONG_RUN)];
+  const out: string[] = [];
+  let done = 0;
+  for (let i = 0; i < runs.length; ) {
+    const first = runs[i];
+    const width = first[0].length;
+    let last = first;
+    let length = width;
+    const endOf = (m: RegExpExecArray) => m.index + m[0].length;
+    for (i++; i < runs.length; i++) {
+      const next = runs[i];
+      const size = next[0].length;
+      const sameRun = next.index === endOf(last);
+      if (!sameRun && !isGap(s.slice(endOf(last), next.index))) break;
+      // Only a last line may be shorter, and only if its padding shows it is one.
+      const isLast = !sameRun && size < width && next[0].endsWith("=");
+      if (size !== width && !sameRun && !isLast) break;
+      last = next;
+      length += size;
+      if (isLast) {
+        i++;
+        break;
+      }
+    }
+    if (length < ENCODED_MIN) continue;
+    const block = s.slice(first.index, endOf(last));
+    if (!/[a-z]/.test(block) || !/[A-Z]/.test(block) || !/[0-9]/.test(block)) continue;
+    const before = s.slice(Math.max(0, first.index - 400), first.index);
+    if (before.lastIndexOf("-----BEGIN ") > before.lastIndexOf("-----END ")) continue;
+    if (/https?:\/\/[^\s"'<>()]*$/i.test(before)) continue;
+    out.push(s.slice(done, first.index), `omitted-data;size=${sizeLabel(Math.floor((length * 3) / 4))}`);
+    done = endOf(last);
+  }
+  return done === 0 ? s : out.join("") + s.slice(done);
+}
+
 /** For text quoted into an outgoing message, where there are no attachment numbers. */
 export function omitDataImages(text: string): string {
   return replaceDataImages(text, false, (type, content) => note(type, content.length));
@@ -196,9 +252,9 @@ export function omitDataImages(text: string): string {
 const digest = (type: string, content: Buffer) =>
   `${type.toLowerCase().replace(/^image\/jpg$/, "image/jpeg")} ${createHash("sha256").update(content).digest("hex")}`;
 
-export async function viewMessage(source: Buffer): Promise<MessageView> {
+export async function viewMessage(source: Buffer, hurry = false): Promise<MessageView> {
   // keepCidLinks: otherwise mailparser writes every embedded picture into the HTML.
-  const parsed = await simpleParser(source, { keepCidLinks: true });
+  const parsed = await parseMail(source, { keepCidLinks: true, hurry });
   const files: MessageFile[] = (parsed.attachments ?? []).map((a) => ({
     filename: a.filename ?? null,
     contentType: a.contentType ?? "application/octet-stream",
@@ -239,7 +295,7 @@ export async function viewMessage(source: Buffer): Promise<MessageView> {
       const i = attached.findIndex((a) => a.cid === cid && /^image\/\w+$/i.test(a.contentType));
       return i < 0 ? link : note(files[i].contentType, files[i].size, i);
     });
-    html = replaceDataImages(linked, true, onImage(true));
+    html = omitEncoded(replaceDataImages(linked, true, onImage(true)));
   }
   // The text copy of an HTML body may have re-wrapped a text picture, which
   // would list it twice, so there only base64 pictures can add to the list.
@@ -247,8 +303,10 @@ export async function viewMessage(source: Buffer): Promise<MessageView> {
   const text =
     parsed.text === undefined || parsed.text === null
       ? null
-      : replaceDataImages(parsed.text, false, (type, content, isBase64) =>
-          onImage(isBase64 || !hasHtml)(type, content, isBase64),
+      : omitEncoded(
+          replaceDataImages(parsed.text, false, (type, content, isBase64) =>
+            onImage(isBase64 || !hasHtml)(type, content, isBase64),
+          ),
         );
   return { parsed, html, text, files };
 }
