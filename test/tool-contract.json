@@ -2044,6 +2044,7 @@
     "http PROPFIND https://caldav.icloud.com/123/calendars/ cal-user",
     "http PROPFIND https://caldav.icloud.com/123/calendars/work/ cal-user",
     "http REPORT https://caldav.icloud.com/123/calendars/work/ cal-user",
+    "http REPORT https://caldav.icloud.com/123/calendars/work/ cal-user",
     "http REPORT https://caldav.icloud.com/123/calendars/work/ cal-user"
    ]
   },
@@ -2535,6 +2536,7 @@
     "http PROPFIND https://caldav.icloud.com/123/principal/ cal-user",
     "http PROPFIND https://caldav.icloud.com/123/calendars/ cal-user",
     "http PROPFIND https://caldav.icloud.com/123/calendars/work/ cal-user",
+    "http REPORT https://caldav.icloud.com/123/calendars/work/ cal-user",
     "http REPORT https://caldav.icloud.com/123/calendars/work/ cal-user",
     "http REPORT https://caldav.icloud.com/123/calendars/work/ cal-user"
    ]
