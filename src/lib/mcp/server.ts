@@ -2,12 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AddressObject, ParsedMail } from "mailparser";
 import { z } from "zod";
 import type { McpContext } from "./context";
-import {
-  listUserAccounts,
-  listUserCalendarAccounts,
-  requireAccount,
-  requireCalendarAccount,
-} from "./context";
+import { listUserAccounts, listUserCalendarAccounts, requireAccount } from "./context";
 import {
   copyMessages,
   createFolder,
@@ -30,7 +25,7 @@ import { parseMail } from "@/lib/parse-mail";
 import { cleanQuotedHtml, originalText, UNQUOTABLE } from "@/lib/quote";
 import { mailboxes, quoteOriginal, replyRecipients, replySubject } from "@/lib/reply";
 import { shortenThread } from "@/lib/thread-size";
-import { TOOL_HINTS } from "@/lib/mcp/annotations";
+import { toolRegistrar } from "@/lib/mcp/tool";
 import { escapeHtml, sanitizeSignatureHtml, saveDraft, sendMail } from "@/lib/smtp";
 import { relayConfig } from "@/lib/relay";
 import { configuredFeeds, displayTz, findFeed, listFeedEvents } from "@/lib/ics-feed";
@@ -126,14 +121,6 @@ function untrustedResult(data: object) {
   return jsonResult({ about_this_result: UNTRUSTED_NOTICE, ...data });
 }
 
-function errorResult(err: unknown) {
-  const msg = err instanceof Error ? err.message : String(err);
-  return {
-    isError: true as const,
-    content: [{ type: "text" as const, text: msg }],
-  };
-}
-
 function parseDate(input: string | undefined): Date | undefined {
   if (!input) return undefined;
   const d = new Date(input);
@@ -151,14 +138,9 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     },
   );
 
-  const register = server.registerTool.bind(server);
-  server.registerTool = ((name: string, config: object, handler: never) => {
-    const annotations = TOOL_HINTS[name];
-    if (!annotations) throw new Error(`no hints for tool ${name}`);
-    return register(name, { ...config, annotations }, handler);
-  }) as typeof server.registerTool;
+  const { tool, mailTool, calendarTool } = toolRegistrar(server, ctx.userId);
 
-  server.registerTool(
+  tool(
     "list_accounts",
     {
       title: "List email accounts",
@@ -166,16 +148,12 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       inputSchema: {},
     },
     async () => {
-      try {
-        const rows = await listUserAccounts(ctx.userId);
-        return jsonResult({ accounts: rows });
-      } catch (e) {
-        return errorResult(e);
-      }
+      const rows = await listUserAccounts(ctx.userId);
+      return jsonResult({ accounts: rows });
     },
   );
 
-  server.registerTool(
+  mailTool(
     "list_folders",
     {
       title: "List IMAP folders",
@@ -184,18 +162,13 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         account_id: z.string().uuid().describe("Account ID returned by list_accounts"),
       },
     },
-    async ({ account_id }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const folders = await listFolders(acc);
-        return jsonResult({ folders });
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc) => {
+      const folders = await listFolders(acc);
+      return jsonResult({ folders });
     },
   );
 
-  server.registerTool(
+  mailTool(
     "list_messages",
     {
       title: "List messages in folder",
@@ -209,23 +182,18 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         unread_only: z.boolean().optional(),
       },
     },
-    async ({ account_id, folder, limit, since, unread_only }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const messages = await listMessages(acc, {
-          folder,
-          limit,
-          since: parseDate(since),
-          unreadOnly: unread_only,
-        });
-        return untrustedResult({ messages });
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, { folder, limit, since, unread_only }) => {
+      const messages = await listMessages(acc, {
+        folder,
+        limit,
+        since: parseDate(since),
+        unreadOnly: unread_only,
+      });
+      return untrustedResult({ messages });
     },
   );
 
-  server.registerTool(
+  mailTool(
     "get_message",
     {
       title: "Get full message",
@@ -237,26 +205,21 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         uid: z.number().int().positive(),
       },
     },
-    async ({ account_id, folder, uid }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const msg = await getMessageView(acc, folder, uid);
-        if (!msg) return errorResult(new Error("message not found"));
-        const enriched = {
-          ...msg,
-          attachments: msg.attachments.map((a) => ({
-            ...a,
-            ...attachmentDownloadUrl(ctx.userId, account_id, folder, uid, a.index),
-          })),
-        };
-        return untrustedResult({ message: enriched });
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, { account_id, folder, uid }) => {
+      const msg = await getMessageView(acc, folder, uid);
+      if (!msg) throw new Error("message not found");
+      const enriched = {
+        ...msg,
+        attachments: msg.attachments.map((a) => ({
+          ...a,
+          ...attachmentDownloadUrl(ctx.userId, account_id, folder, uid, a.index),
+        })),
+      };
+      return untrustedResult({ message: enriched });
     },
   );
 
-  server.registerTool(
+  mailTool(
     "search_messages",
     {
       title: "Search messages",
@@ -275,28 +238,23 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         limit: z.number().int().min(1).max(200).optional(),
       },
     },
-    async (args) => {
-      try {
-        const acc = await requireAccount(ctx.userId, args.account_id);
-        const messages = await searchMessages(acc, {
-          folder: args.folder,
-          from: args.from,
-          to: args.to,
-          subject: args.subject,
-          body: args.body,
-          dateFrom: parseDate(args.date_from),
-          dateTo: parseDate(args.date_to),
-          unreadOnly: args.unread_only,
-          limit: args.limit,
-        });
-        return untrustedResult({ messages });
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, args) => {
+      const messages = await searchMessages(acc, {
+        folder: args.folder,
+        from: args.from,
+        to: args.to,
+        subject: args.subject,
+        body: args.body,
+        dateFrom: parseDate(args.date_from),
+        dateTo: parseDate(args.date_to),
+        unreadOnly: args.unread_only,
+        limit: args.limit,
+      });
+      return untrustedResult({ messages });
     },
   );
 
-  server.registerTool(
+  tool(
     "send_message",
     {
       title: "Send email",
@@ -321,30 +279,26 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async (args) => {
-      try {
-        if (!args.body_text && !args.body_html) {
-          return errorResult(new Error("body_text or body_html required"));
-        }
-        const acc = await requireAccount(ctx.userId, args.account_id);
-        const result = await sendMail(acc, {
-          confirmResend: args.confirm_resend,
-          to: args.to,
-          cc: args.cc,
-          bcc: args.bcc,
-          subject: args.subject,
-          text: args.body_text,
-          html: args.body_html,
-          includeSignature: args.include_signature,
-          attachments: toOutgoing(ctx.userId, args.attachments),
-        });
-        return jsonResult(result);
-      } catch (e) {
-        return errorResult(e);
+      if (!args.body_text && !args.body_html) {
+        throw new Error("body_text or body_html required");
       }
+      const acc = await requireAccount(ctx.userId, args.account_id);
+      const result = await sendMail(acc, {
+        confirmResend: args.confirm_resend,
+        to: args.to,
+        cc: args.cc,
+        bcc: args.bcc,
+        subject: args.subject,
+        text: args.body_text,
+        html: args.body_html,
+        includeSignature: args.include_signature,
+        attachments: toOutgoing(ctx.userId, args.attachments),
+      });
+      return jsonResult(result);
     },
   );
 
-  server.registerTool(
+  tool(
     "create_upload_link",
     {
       title: "Create upload link for an attachment",
@@ -369,28 +323,24 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async (args) => {
-      try {
-        const uploadId = newUploadId();
-        const token = signUploadToken({
-          uploadId,
-          userId: ctx.userId,
-          filename: cleanFilename(args.filename),
-          contentType: args.content_type,
-          sha256: args.sha256.toLowerCase(),
-        });
-        return jsonResult({
-          upload_id: uploadId,
-          upload_url: `${appBaseUrl()}/api/uploads/${token}`,
-          link_expires_at: new Date(Date.now() + UPLOAD_LINK_TTL_SECONDS * 1000).toISOString(),
-          max_bytes: MAX_UPLOAD_BYTES,
-        });
-      } catch (e) {
-        return errorResult(e);
-      }
+      const uploadId = newUploadId();
+      const token = signUploadToken({
+        uploadId,
+        userId: ctx.userId,
+        filename: cleanFilename(args.filename),
+        contentType: args.content_type,
+        sha256: args.sha256.toLowerCase(),
+      });
+      return jsonResult({
+        upload_id: uploadId,
+        upload_url: `${appBaseUrl()}/api/uploads/${token}`,
+        link_expires_at: new Date(Date.now() + UPLOAD_LINK_TTL_SECONDS * 1000).toISOString(),
+        max_bytes: MAX_UPLOAD_BYTES,
+      });
     },
   );
 
-  server.registerTool(
+  tool(
     "check_send_status",
     {
       title: "Check send status",
@@ -401,23 +351,19 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async (args) => {
-      try {
-        const relay = relayConfig(ctx.userId);
-        if (!relay) return errorResult(new Error("this server does not send through a relay"));
-        if (typeof relay === "string") return errorResult(new Error(relay));
-        const res = await fetch(`${relay.url}/status/${args.request_id}`, {
-          headers: { authorization: `Bearer ${relay.secret}` },
-          signal: AbortSignal.timeout(10_000),
-        });
-        const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        return jsonResult(body);
-      } catch (e) {
-        return errorResult(e);
-      }
+      const relay = relayConfig(ctx.userId);
+      if (!relay) throw new Error("this server does not send through a relay");
+      if (typeof relay === "string") throw new Error(relay);
+      const res = await fetch(`${relay.url}/status/${args.request_id}`, {
+        headers: { authorization: `Bearer ${relay.secret}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      return jsonResult(body);
     },
   );
 
-  server.registerTool(
+  tool(
     "save_draft",
     {
       title: "Save draft",
@@ -440,74 +386,70 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async (args) => {
-      try {
-        if (!args.body_text && !args.body_html) {
-          return errorResult(new Error("body_text or body_html required"));
-        }
-        if ((args.reply_to_folder == null) !== (args.reply_to_uid == null)) {
-          return errorResult(new Error("reply_to_folder and reply_to_uid go together"));
-        }
-        const acc = await requireAccount(ctx.userId, args.account_id);
-
-        let to = args.to;
-        let cc = args.cc;
-        let subject = args.subject ?? "";
-        let bodyText = args.body_text;
-        let bodyHtml = args.body_html;
-        let inReplyTo: string | undefined;
-        let references: string[] | undefined;
-        let notes: Record<string, unknown> = {};
-
-        if (args.reply_to_folder && args.reply_to_uid) {
-          const original = await getMessage(acc, args.reply_to_folder, args.reply_to_uid);
-          if (!original) return errorResult(new Error("original message not found"));
-          const reply = replyRecipients(original.parsed, acc.email, args.reply_all);
-          if (to.length === 0) {
-            to = reply.to;
-            if (reply.senderUnreadable) {
-              notes.warning = "The sender's address could not be read, so it is not among the recipients.";
-            }
-          }
-          if (!cc && args.reply_all) {
-            // With To given by the caller, everyone else on the original is copied.
-            const chosen = new Set(to.map((a) => a.toLowerCase()));
-            const others = args.to.length ? [...reply.to, ...reply.cc] : reply.cc;
-            cc = others.filter((a) => !chosen.has(a.toLowerCase()));
-          }
-          if (!args.subject) subject = replySubject(original.subject);
-          const refs = [...original.references];
-          if (original.messageId) refs.push(original.messageId);
-          references = refs.filter(Boolean);
-          inReplyTo = original.messageId ?? undefined;
-          if (args.quote_original) {
-            ({ text: bodyText, html: bodyHtml } = await quoteOriginal(original, bodyText, bodyHtml));
-          }
-          notes = { ...notes, ...replyNotes(original, reply.skipped) };
-        }
-
-        const result = await saveDraft(acc, {
-          to,
-          cc,
-          bcc: args.bcc,
-          subject,
-          text: bodyText,
-          html: bodyHtml,
-          includeSignature: args.include_signature,
-          inReplyTo,
-          references,
-          attachments: toOutgoing(ctx.userId, args.attachments),
-        });
-        if (!result.ok) {
-          return errorResult(new Error(`Draft not saved: ${result.error ?? "the Drafts folder could not be written"}`));
-        }
-        return jsonResult({ ...result, to, cc, bcc: args.bcc, ...notes });
-      } catch (e) {
-        return errorResult(e);
+      if (!args.body_text && !args.body_html) {
+        throw new Error("body_text or body_html required");
       }
+      if ((args.reply_to_folder == null) !== (args.reply_to_uid == null)) {
+        throw new Error("reply_to_folder and reply_to_uid go together");
+      }
+      const acc = await requireAccount(ctx.userId, args.account_id);
+
+      let to = args.to;
+      let cc = args.cc;
+      let subject = args.subject ?? "";
+      let bodyText = args.body_text;
+      let bodyHtml = args.body_html;
+      let inReplyTo: string | undefined;
+      let references: string[] | undefined;
+      let notes: Record<string, unknown> = {};
+
+      if (args.reply_to_folder && args.reply_to_uid) {
+        const original = await getMessage(acc, args.reply_to_folder, args.reply_to_uid);
+        if (!original) throw new Error("original message not found");
+        const reply = replyRecipients(original.parsed, acc.email, args.reply_all);
+        if (to.length === 0) {
+          to = reply.to;
+          if (reply.senderUnreadable) {
+            notes.warning = "The sender's address could not be read, so it is not among the recipients.";
+          }
+        }
+        if (!cc && args.reply_all) {
+          // With To given by the caller, everyone else on the original is copied.
+          const chosen = new Set(to.map((a) => a.toLowerCase()));
+          const others = args.to.length ? [...reply.to, ...reply.cc] : reply.cc;
+          cc = others.filter((a) => !chosen.has(a.toLowerCase()));
+        }
+        if (!args.subject) subject = replySubject(original.subject);
+        const refs = [...original.references];
+        if (original.messageId) refs.push(original.messageId);
+        references = refs.filter(Boolean);
+        inReplyTo = original.messageId ?? undefined;
+        if (args.quote_original) {
+          ({ text: bodyText, html: bodyHtml } = await quoteOriginal(original, bodyText, bodyHtml));
+        }
+        notes = { ...notes, ...replyNotes(original, reply.skipped) };
+      }
+
+      const result = await saveDraft(acc, {
+        to,
+        cc,
+        bcc: args.bcc,
+        subject,
+        text: bodyText,
+        html: bodyHtml,
+        includeSignature: args.include_signature,
+        inReplyTo,
+        references,
+        attachments: toOutgoing(ctx.userId, args.attachments),
+      });
+      if (!result.ok) {
+        throw new Error(`Draft not saved: ${result.error ?? "the Drafts folder could not be written"}`);
+      }
+      return jsonResult({ ...result, to, cc, bcc: args.bcc, ...notes });
     },
   );
 
-  server.registerTool(
+  tool(
     "reply_message",
     {
       title: "Reply to message",
@@ -532,50 +474,44 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async (args) => {
-      try {
-        if (!args.body_text && !args.body_html) {
-          return errorResult(new Error("body_text or body_html required"));
-        }
-        const acc = await requireAccount(ctx.userId, args.account_id);
-        const original = await getMessage(acc, args.folder, args.uid);
-        if (!original) return errorResult(new Error("original message not found"));
-
-        const { to, cc, skipped, senderUnreadable } = replyRecipients(original.parsed, acc.email, args.reply_all);
-        if (senderUnreadable) {
-          return errorResult(
-            new Error(
-              "not sent: the sender's address could not be read. Use send_message with an address the user confirms.",
-            ),
-          );
-        }
-
-        const refs = [...original.references];
-        if (original.messageId) refs.push(original.messageId);
-
-        const body = args.quote_original
-          ? await quoteOriginal(original, args.body_text, args.body_html)
-          : { text: args.body_text, html: args.body_html };
-
-        const result = await sendMail(acc, {
-          confirmResend: args.confirm_resend,
-          to,
-          cc: cc.length ? cc : undefined,
-          subject: replySubject(original.subject),
-          text: body.text,
-          html: body.html,
-          includeSignature: args.include_signature,
-          inReplyTo: original.messageId ?? undefined,
-          references: refs.filter(Boolean),
-          attachments: toOutgoing(ctx.userId, args.attachments),
-        });
-        return jsonResult({ ...result, to, cc, ...replyNotes(original, skipped) });
-      } catch (e) {
-        return errorResult(e);
+      if (!args.body_text && !args.body_html) {
+        throw new Error("body_text or body_html required");
       }
+      const acc = await requireAccount(ctx.userId, args.account_id);
+      const original = await getMessage(acc, args.folder, args.uid);
+      if (!original) throw new Error("original message not found");
+
+      const { to, cc, skipped, senderUnreadable } = replyRecipients(original.parsed, acc.email, args.reply_all);
+      if (senderUnreadable) {
+        throw new Error(
+          "not sent: the sender's address could not be read. Use send_message with an address the user confirms.",
+        );
+      }
+
+      const refs = [...original.references];
+      if (original.messageId) refs.push(original.messageId);
+
+      const body = args.quote_original
+        ? await quoteOriginal(original, args.body_text, args.body_html)
+        : { text: args.body_text, html: args.body_html };
+
+      const result = await sendMail(acc, {
+        confirmResend: args.confirm_resend,
+        to,
+        cc: cc.length ? cc : undefined,
+        subject: replySubject(original.subject),
+        text: body.text,
+        html: body.html,
+        includeSignature: args.include_signature,
+        inReplyTo: original.messageId ?? undefined,
+        references: refs.filter(Boolean),
+        attachments: toOutgoing(ctx.userId, args.attachments),
+      });
+      return jsonResult({ ...result, to, cc, ...replyNotes(original, skipped) });
     },
   );
 
-  server.registerTool(
+  tool(
     "forward_message",
     {
       title: "Forward message",
@@ -605,110 +541,104 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async (args) => {
-      try {
-        const denied = disallowedForwardRecipients([
-          ...args.to,
-          ...(args.cc ?? []),
-          ...(args.bcc ?? []),
-        ]);
-        if (denied.length) {
-          return errorResult(
-            new Error(
-              `forward refused: recipient(s) not allowed by FORWARD_ALLOWLIST: ${denied.join(", ")}`,
-            ),
-          );
-        }
-
-        // Checked before the original is fetched, so a missing upload fails fast.
-        const added = toOutgoing(ctx.userId, args.attachments) ?? [];
-
-        const acc = await requireAccount(ctx.userId, args.account_id);
-        const source = await getMessageSource(acc, args.folder, args.uid);
-        if (!source) return errorResult(new Error("original message not found"));
-        // keepCidLinks: leave cid: references in the HTML so they resolve
-        // against the re-attached inline parts instead of data: URIs.
-        const original = await parseMail(source, { keepCidLinks: true, text: args.mode === "inline" });
-
-        const subject = forwardSubject(original.subject);
-        const signature =
-          args.include_signature && acc.signatureHtml
-            ? sanitizeSignatureHtml(acc.signatureHtml)
-            : null;
-        const commentHtml =
-          args.comment_html ??
-          (args.comment_text
-            ? `<div style="white-space:pre-wrap">${escapeHtml(args.comment_text)}</div>`
-            : "");
-        const headHtml = [commentHtml, signature].filter(Boolean).join("<br/><br/>");
-
-        let text: string | undefined;
-        let html: string | undefined;
-        let attachments: OutgoingAttachment[];
-        const asFile: OutgoingAttachment = {
-          filename: emlFilename(original.subject),
-          content: source,
-          contentType: "message/rfc822",
-        };
-
-        if (args.mode === "attachment") {
-          text = args.comment_text;
-          html = headHtml || undefined;
-          attachments = [asFile];
-        } else {
-          const fields = forwardHeaderFields(original);
-          const plain = await originalText(original.text, original.html || null);
-          text = [
-            args.comment_text ?? "",
-            "",
-            FORWARD_SEPARATOR,
-            ...fields.map(([k, v]) => `${k}: ${v}`),
-            "",
-            plain,
-          ].join("\n");
-
-          const block =
-            `<div>${FORWARD_SEPARATOR}<br/>` +
-            fields.map(([k, v]) => `${k}: ${escapeHtml(v)}`).join("<br/>") +
-            "</div><br/>";
-          const cleaned = typeof original.html === "string" ? await cleanQuotedHtml(original.html) : null;
-          const body = cleaned ?? `<div style="white-space:pre-wrap">${escapeHtml(plain)}</div>`;
-          html = `${headHtml ? `${headHtml}<br/><br/>` : ""}${block}${body}`;
-
-          // When no copy of the body could be made, the whole original goes along
-          // as a file, its attachments inside, so that nothing is lost.
-          const lost = cleaned === null && plain === UNQUOTABLE;
-          attachments = lost ? [asFile] : (original.attachments ?? []).map((a, i) => ({
-            filename: a.filename ?? `attachment-${i + 1}`,
-            content: Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content as Uint8Array),
-            contentType: a.contentType,
-            contentId: a.cid,
-            isInline: a.contentDisposition === "inline",
-          }));
-        }
-
-        attachments.push(...added);
-
-        const result = await sendMail(acc, {
-          confirmResend: args.confirm_resend,
-          to: args.to,
-          cc: args.cc,
-          bcc: args.bcc,
-          subject,
-          text,
-          html,
-          // The signature is already placed between the comment and the
-          // forwarded content; sendMail would append it after the original.
-          includeSignature: false,
-          attachments: attachments.length ? attachments : undefined,
-        });
-        return jsonResult({ ...result, mode: args.mode, attachmentCount: attachments.length });
-      } catch (e) {
-        return errorResult(e);
+      const denied = disallowedForwardRecipients([
+        ...args.to,
+        ...(args.cc ?? []),
+        ...(args.bcc ?? []),
+      ]);
+      if (denied.length) {
+        throw new Error(
+          `forward refused: recipient(s) not allowed by FORWARD_ALLOWLIST: ${denied.join(", ")}`,
+        );
       }
+
+      // Checked before the original is fetched, so a missing upload fails fast.
+      const added = toOutgoing(ctx.userId, args.attachments) ?? [];
+
+      const acc = await requireAccount(ctx.userId, args.account_id);
+      const source = await getMessageSource(acc, args.folder, args.uid);
+      if (!source) throw new Error("original message not found");
+      // keepCidLinks: leave cid: references in the HTML so they resolve
+      // against the re-attached inline parts instead of data: URIs.
+      const original = await parseMail(source, { keepCidLinks: true, text: args.mode === "inline" });
+
+      const subject = forwardSubject(original.subject);
+      const signature =
+        args.include_signature && acc.signatureHtml
+          ? sanitizeSignatureHtml(acc.signatureHtml)
+          : null;
+      const commentHtml =
+        args.comment_html ??
+        (args.comment_text
+          ? `<div style="white-space:pre-wrap">${escapeHtml(args.comment_text)}</div>`
+          : "");
+      const headHtml = [commentHtml, signature].filter(Boolean).join("<br/><br/>");
+
+      let text: string | undefined;
+      let html: string | undefined;
+      let attachments: OutgoingAttachment[];
+      const asFile: OutgoingAttachment = {
+        filename: emlFilename(original.subject),
+        content: source,
+        contentType: "message/rfc822",
+      };
+
+      if (args.mode === "attachment") {
+        text = args.comment_text;
+        html = headHtml || undefined;
+        attachments = [asFile];
+      } else {
+        const fields = forwardHeaderFields(original);
+        const plain = await originalText(original.text, original.html || null);
+        text = [
+          args.comment_text ?? "",
+          "",
+          FORWARD_SEPARATOR,
+          ...fields.map(([k, v]) => `${k}: ${v}`),
+          "",
+          plain,
+        ].join("\n");
+
+        const block =
+          `<div>${FORWARD_SEPARATOR}<br/>` +
+          fields.map(([k, v]) => `${k}: ${escapeHtml(v)}`).join("<br/>") +
+          "</div><br/>";
+        const cleaned = typeof original.html === "string" ? await cleanQuotedHtml(original.html) : null;
+        const body = cleaned ?? `<div style="white-space:pre-wrap">${escapeHtml(plain)}</div>`;
+        html = `${headHtml ? `${headHtml}<br/><br/>` : ""}${block}${body}`;
+
+        // When no copy of the body could be made, the whole original goes along
+        // as a file, its attachments inside, so that nothing is lost.
+        const lost = cleaned === null && plain === UNQUOTABLE;
+        attachments = lost ? [asFile] : (original.attachments ?? []).map((a, i) => ({
+          filename: a.filename ?? `attachment-${i + 1}`,
+          content: Buffer.isBuffer(a.content) ? a.content : Buffer.from(a.content as Uint8Array),
+          contentType: a.contentType,
+          contentId: a.cid,
+          isInline: a.contentDisposition === "inline",
+        }));
+      }
+
+      attachments.push(...added);
+
+      const result = await sendMail(acc, {
+        confirmResend: args.confirm_resend,
+        to: args.to,
+        cc: args.cc,
+        bcc: args.bcc,
+        subject,
+        text,
+        html,
+        // The signature is already placed between the comment and the
+        // forwarded content; sendMail would append it after the original.
+        includeSignature: false,
+        attachments: attachments.length ? attachments : undefined,
+      });
+      return jsonResult({ ...result, mode: args.mode, attachmentCount: attachments.length });
     },
   );
 
-  server.registerTool(
+  mailTool(
     "get_thread",
     {
       title: "Get full conversation thread",
@@ -736,43 +666,38 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           .describe("Return everything, however long. By default a very long thread is shortened to fit in one answer."),
       },
     },
-    async ({ account_id, folder, uid, cross_folder, max_messages, full }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const thread = await getThread(acc, folder, uid, {
-          crossFolder: cross_folder,
-          maxMessages: max_messages,
-        });
-        if (!thread) return errorResult(new Error("anchor message not found"));
-        const enriched = {
-          about_this_result: UNTRUSTED_NOTICE,
-          strategy: thread.strategy,
-          threadId: thread.threadId,
-          truncated: thread.truncated,
-          foldersNotSearched: thread.foldersNotSearched,
-          count: thread.messages.length,
-          messages: thread.messages.map((m) => ({
-            ...m,
-            attachments: m.attachments.map((a) => ({
-              ...a,
-              ...attachmentDownloadUrl(
-                ctx.userId,
-                account_id,
-                m.folder,
-                m.uid,
-                a.index,
-              ),
-            })),
+    async (acc, { account_id, folder, uid, cross_folder, max_messages, full }) => {
+      const thread = await getThread(acc, folder, uid, {
+        crossFolder: cross_folder,
+        maxMessages: max_messages,
+      });
+      if (!thread) throw new Error("anchor message not found");
+      const enriched = {
+        about_this_result: UNTRUSTED_NOTICE,
+        strategy: thread.strategy,
+        threadId: thread.threadId,
+        truncated: thread.truncated,
+        foldersNotSearched: thread.foldersNotSearched,
+        count: thread.messages.length,
+        messages: thread.messages.map((m) => ({
+          ...m,
+          attachments: m.attachments.map((a) => ({
+            ...a,
+            ...attachmentDownloadUrl(
+              ctx.userId,
+              account_id,
+              m.folder,
+              m.uid,
+              a.index,
+            ),
           })),
-        };
-        return jsonResult(full ? enriched : await shortenThread(enriched, { folder, uid }));
-      } catch (e) {
-        return errorResult(e);
-      }
+        })),
+      };
+      return jsonResult(full ? enriched : await shortenThread(enriched, { folder, uid }));
     },
   );
 
-  server.registerTool(
+  mailTool(
     "get_attachment",
     {
       title: "Get an attachment download URL",
@@ -800,74 +725,67 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           .describe("Cap applied when inline_blob=true."),
       },
     },
-    async ({ account_id, folder, uid, attachment_index, inline_blob, max_size_mb }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const att = await getAttachment(acc, folder, uid, attachment_index);
-        if (!att) return errorResult(new Error("attachment not found"));
+    async (acc, { account_id, folder, uid, attachment_index, inline_blob, max_size_mb }) => {
+      const att = await getAttachment(acc, folder, uid, attachment_index);
+      if (!att) throw new Error("attachment not found");
 
-        const dl = attachmentDownloadUrl(
-          ctx.userId,
-          account_id,
-          folder,
-          uid,
-          attachment_index,
-        );
+      const dl = attachmentDownloadUrl(
+        ctx.userId,
+        account_id,
+        folder,
+        uid,
+        attachment_index,
+      );
 
-        const summary = {
-          filename: att.filename,
-          contentType: att.contentType,
-          size: att.size,
-          contentId: att.contentId,
-          isInline: att.isInline,
-          download_url: dl.url,
-          expires_at: dl.expires_at,
-        };
+      const summary = {
+        filename: att.filename,
+        contentType: att.contentType,
+        size: att.size,
+        contentId: att.contentId,
+        isInline: att.isInline,
+        download_url: dl.url,
+        expires_at: dl.expires_at,
+      };
 
-        const isImage = att.contentType.toLowerCase().startsWith("image/");
-        type Item =
-          | { type: "text"; text: string }
-          | { type: "image"; data: string; mimeType: string }
-          | {
-              type: "resource";
-              resource: { uri: string; mimeType: string; blob: string };
-            };
-        const content: Item[] = [
-          { type: "text", text: untrustedResult(summary).content[0].text },
-        ];
+      const isImage = att.contentType.toLowerCase().startsWith("image/");
+      type Item =
+        | { type: "text"; text: string }
+        | { type: "image"; data: string; mimeType: string }
+        | {
+            type: "resource";
+            resource: { uri: string; mimeType: string; blob: string };
+          };
+      const content: Item[] = [
+        { type: "text", text: untrustedResult(summary).content[0].text },
+      ];
 
-        if (isImage) {
-          content.push({
-            type: "image",
-            data: att.base64,
-            mimeType: att.contentType,
-          });
-        }
-
-        if (inline_blob && !isImage) {
-          const maxBytes = max_size_mb * 1024 * 1024;
-          if (att.size > maxBytes) {
-            return errorResult(
-              new Error(
-                `inline_blob requested but attachment is ${Math.round(att.size / 1024 / 1024)} MB, over the ${max_size_mb} MB limit — raise max_size_mb or rely on download_url`,
-              ),
-            );
-          }
-          const uri = `mail-attachment://${account_id}/${encodeURIComponent(folder)}/${uid}/${attachment_index}`;
-          content.push({
-            type: "resource",
-            resource: { uri, mimeType: att.contentType, blob: att.base64 },
-          });
-        }
-
-        return { content };
-      } catch (e) {
-        return errorResult(e);
+      if (isImage) {
+        content.push({
+          type: "image",
+          data: att.base64,
+          mimeType: att.contentType,
+        });
       }
+
+      if (inline_blob && !isImage) {
+        const maxBytes = max_size_mb * 1024 * 1024;
+        if (att.size > maxBytes) {
+          throw new Error(
+            `inline_blob requested but attachment is ${Math.round(att.size / 1024 / 1024)} MB, over the ${max_size_mb} MB limit — raise max_size_mb or rely on download_url`,
+          );
+        }
+        const uri = `mail-attachment://${account_id}/${encodeURIComponent(folder)}/${uid}/${attachment_index}`;
+        content.push({
+          type: "resource",
+          resource: { uri, mimeType: att.contentType, blob: att.base64 },
+        });
+      }
+
+      return { content };
     },
   );
 
-  server.registerTool(
+  mailTool(
     "mark_read",
     {
       title: "Mark as read",
@@ -878,18 +796,11 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         uids: z.array(z.number().int().positive()).min(1),
       },
     },
-    async ({ account_id, folder, uids }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await setMessageFlags(acc, folder, uids, { add: ["\\Seen"] });
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { folder, uids }) =>
+      jsonResult(await setMessageFlags(acc, folder, uids, { add: ["\\Seen"] })),
   );
 
-  server.registerTool(
+  mailTool(
     "mark_unread",
     {
       title: "Mark as unread",
@@ -900,18 +811,11 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         uids: z.array(z.number().int().positive()).min(1),
       },
     },
-    async ({ account_id, folder, uids }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await setMessageFlags(acc, folder, uids, { remove: ["\\Seen"] });
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { folder, uids }) =>
+      jsonResult(await setMessageFlags(acc, folder, uids, { remove: ["\\Seen"] })),
   );
 
-  server.registerTool(
+  mailTool(
     "flag_messages",
     {
       title: "Flag messages (star)",
@@ -923,18 +827,11 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         uids: z.array(z.number().int().positive()).min(1),
       },
     },
-    async ({ account_id, folder, uids }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await setMessageFlags(acc, folder, uids, { add: ["\\Flagged"] });
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { folder, uids }) =>
+      jsonResult(await setMessageFlags(acc, folder, uids, { add: ["\\Flagged"] })),
   );
 
-  server.registerTool(
+  mailTool(
     "unflag_messages",
     {
       title: "Remove flag (unstar)",
@@ -945,18 +842,11 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         uids: z.array(z.number().int().positive()).min(1),
       },
     },
-    async ({ account_id, folder, uids }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await setMessageFlags(acc, folder, uids, { remove: ["\\Flagged"] });
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { folder, uids }) =>
+      jsonResult(await setMessageFlags(acc, folder, uids, { remove: ["\\Flagged"] })),
   );
 
-  server.registerTool(
+  tool(
     "set_flags",
     {
       title: "Add/remove arbitrary IMAP flags",
@@ -971,20 +861,16 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async ({ account_id, folder, uids, add, remove }) => {
-      try {
-        if (!add?.length && !remove?.length) {
-          return errorResult(new Error("at least one of add/remove must be non-empty"));
-        }
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await setMessageFlags(acc, folder, uids, { add, remove });
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
+      if (!add?.length && !remove?.length) {
+        throw new Error("at least one of add/remove must be non-empty");
       }
+      const acc = await requireAccount(ctx.userId, account_id);
+      const res = await setMessageFlags(acc, folder, uids, { add, remove });
+      return jsonResult(res);
     },
   );
 
-  server.registerTool(
+  mailTool(
     "move_messages",
     {
       title: "Move messages",
@@ -996,18 +882,11 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         uids: z.array(z.number().int().positive()).min(1),
       },
     },
-    async ({ account_id, from_folder, to_folder, uids }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await moveMessages(acc, from_folder, uids, to_folder);
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { from_folder, to_folder, uids }) =>
+      jsonResult(await moveMessages(acc, from_folder, uids, to_folder)),
   );
 
-  server.registerTool(
+  mailTool(
     "copy_messages",
     {
       title: "Copy messages",
@@ -1019,18 +898,11 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         uids: z.array(z.number().int().positive()).min(1),
       },
     },
-    async ({ account_id, from_folder, to_folder, uids }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await copyMessages(acc, from_folder, uids, to_folder);
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { from_folder, to_folder, uids }) =>
+      jsonResult(await copyMessages(acc, from_folder, uids, to_folder)),
   );
 
-  server.registerTool(
+  tool(
     "delete_messages",
     {
       title: "Delete messages",
@@ -1047,22 +919,16 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async ({ account_id, folder, uids, permanent }) => {
-      try {
-        if (permanent) {
-          return errorResult(
-            new Error("permanent deletion is turned off: leave permanent unset to move the mail to Trash"),
-          );
-        }
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await deleteMessages(acc, folder, uids);
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
+      if (permanent) {
+        throw new Error("permanent deletion is turned off: leave permanent unset to move the mail to Trash");
       }
+      const acc = await requireAccount(ctx.userId, account_id);
+      const res = await deleteMessages(acc, folder, uids);
+      return jsonResult(res);
     },
   );
 
-  server.registerTool(
+  mailTool(
     "create_folder",
     {
       title: "Create folder",
@@ -1073,18 +939,10 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         path: z.string().min(1),
       },
     },
-    async ({ account_id, path }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await createFolder(acc, path);
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { path }) => jsonResult(await createFolder(acc, path)),
   );
 
-  server.registerTool(
+  mailTool(
     "rename_folder",
     {
       title: "Rename folder",
@@ -1095,18 +953,10 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         to_path: z.string().min(1),
       },
     },
-    async ({ account_id, from_path, to_path }) => {
-      try {
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await renameFolder(acc, from_path, to_path);
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { from_path, to_path }) => jsonResult(await renameFolder(acc, from_path, to_path)),
   );
 
-  server.registerTool(
+  tool(
     "delete_folder",
     {
       title: "Delete folder",
@@ -1118,16 +968,12 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async ({ account_id, path }) => {
-      try {
-        if (path.toUpperCase() === "INBOX") {
-          return errorResult(new Error("cannot delete INBOX"));
-        }
-        const acc = await requireAccount(ctx.userId, account_id);
-        const res = await deleteFolder(acc, path);
-        return jsonResult(res);
-      } catch (e) {
-        return errorResult(e);
+      if (path.toUpperCase() === "INBOX") {
+        throw new Error("cannot delete INBOX");
       }
+      const acc = await requireAccount(ctx.userId, account_id);
+      const res = await deleteFolder(acc, path);
+      return jsonResult(res);
     },
   );
 
@@ -1135,7 +981,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
   // Calendar (CalDAV) tools
   // ──────────────────────────────────────────────────────────────────────────
 
-  server.registerTool(
+  tool(
     "list_calendar_accounts",
     {
       title: "List calendar accounts",
@@ -1144,16 +990,12 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       inputSchema: {},
     },
     async () => {
-      try {
-        const rows = await listUserCalendarAccounts(ctx.userId);
-        return jsonResult({ calendar_accounts: rows });
-      } catch (e) {
-        return errorResult(e);
-      }
+      const rows = await listUserCalendarAccounts(ctx.userId);
+      return jsonResult({ calendar_accounts: rows });
     },
   );
 
-  server.registerTool(
+  calendarTool(
     "list_calendars",
     {
       title: "List calendars",
@@ -1166,18 +1008,13 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           .describe("Calendar account ID returned by list_calendar_accounts"),
       },
     },
-    async ({ account_id }) => {
-      try {
-        const acc = await requireCalendarAccount(ctx.userId, account_id);
-        const calendars = await listCalendars(acc);
-        return jsonResult({ calendars });
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc) => {
+      const calendars = await listCalendars(acc);
+      return jsonResult({ calendars });
     },
   );
 
-  server.registerTool(
+  calendarTool(
     "list_events",
     {
       title: "List calendar events",
@@ -1194,26 +1031,21 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         expand_recurring: z.boolean().default(false),
       },
     },
-    async ({ account_id, calendar_url, time_min, time_max, expand_recurring }) => {
-      try {
-        const acc = await requireCalendarAccount(ctx.userId, account_id);
-        const tMin = parseDate(time_min);
-        const tMax = parseDate(time_max);
-        if (!tMin || !tMax) throw new Error("time_min and time_max are required");
-        const result = await listEvents(acc, {
-          calendarUrl: calendar_url,
-          timeMin: tMin,
-          timeMax: tMax,
-          expandRecurring: expand_recurring,
-        });
-        return untrustedResult(result);
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, { calendar_url, time_min, time_max, expand_recurring }) => {
+      const tMin = parseDate(time_min);
+      const tMax = parseDate(time_max);
+      if (!tMin || !tMax) throw new Error("time_min and time_max are required");
+      const result = await listEvents(acc, {
+        calendarUrl: calendar_url,
+        timeMin: tMin,
+        timeMax: tMax,
+        expandRecurring: expand_recurring,
+      });
+      return untrustedResult(result);
     },
   );
 
-  server.registerTool(
+  calendarTool(
     "get_event",
     {
       title: "Get a single event",
@@ -1225,15 +1057,10 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         event_url: z.string().url(),
       },
     },
-    async ({ account_id, calendar_url, event_url }) => {
-      try {
-        const acc = await requireCalendarAccount(ctx.userId, account_id);
-        const r = await getEvent(acc, calendar_url, event_url);
-        if (!r) return errorResult(new Error("event not found"));
-        return untrustedResult(r);
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, { calendar_url, event_url }) => {
+      const r = await getEvent(acc, calendar_url, event_url);
+      if (!r) throw new Error("event not found");
+      return untrustedResult(r);
     },
   );
 
@@ -1251,7 +1078,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     action: z.enum(["DISPLAY", "EMAIL", "AUDIO"]).optional(),
   });
 
-  server.registerTool(
+  calendarTool(
     "create_event",
     {
       title: "Create a calendar event",
@@ -1292,34 +1119,29 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         status: z.enum(["TENTATIVE", "CONFIRMED", "CANCELLED"]).optional(),
       },
     },
-    async (args) => {
-      try {
-        const acc = await requireCalendarAccount(ctx.userId, args.account_id);
-        const result = await createEvent(acc, args.calendar_url, {
-          summary: args.summary,
-          description: args.description,
-          location: args.location,
-          start: args.start,
-          end: args.end,
-          allDay: args.all_day,
-          tz: args.tz,
-          attendees: args.attendees,
-          organizerEmail: args.organizer_email,
-          rrule: args.rrule,
-          reminders: args.reminders?.map((r) => ({
-            minutesBefore: r.minutes_before,
-            action: r.action,
-          })),
-          status: args.status,
-        });
-        return jsonResult(result);
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, args) => {
+      const result = await createEvent(acc, args.calendar_url, {
+        summary: args.summary,
+        description: args.description,
+        location: args.location,
+        start: args.start,
+        end: args.end,
+        allDay: args.all_day,
+        tz: args.tz,
+        attendees: args.attendees,
+        organizerEmail: args.organizer_email,
+        rrule: args.rrule,
+        reminders: args.reminders?.map((r) => ({
+          minutesBefore: r.minutes_before,
+          action: r.action,
+        })),
+        status: args.status,
+      });
+      return jsonResult(result);
     },
   );
 
-  server.registerTool(
+  calendarTool(
     "update_event",
     {
       title: "Update a calendar event",
@@ -1342,29 +1164,24 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         status: z.enum(["TENTATIVE", "CONFIRMED", "CANCELLED"]).optional(),
       },
     },
-    async (args) => {
-      try {
-        const acc = await requireCalendarAccount(ctx.userId, args.account_id);
-        const result = await updateEvent(acc, args.calendar_url, args.event_url, args.etag, {
-          summary: args.summary,
-          description: args.description,
-          location: args.location,
-          start: args.start,
-          end: args.end,
-          allDay: args.all_day,
-          tz: args.tz,
-          attendees: args.attendees,
-          rrule: args.rrule,
-          status: args.status,
-        });
-        return jsonResult(result);
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, args) => {
+      const result = await updateEvent(acc, args.calendar_url, args.event_url, args.etag, {
+        summary: args.summary,
+        description: args.description,
+        location: args.location,
+        start: args.start,
+        end: args.end,
+        allDay: args.all_day,
+        tz: args.tz,
+        attendees: args.attendees,
+        rrule: args.rrule,
+        status: args.status,
+      });
+      return jsonResult(result);
     },
   );
 
-  server.registerTool(
+  calendarTool(
     "delete_event",
     {
       title: "Delete a calendar event",
@@ -1376,20 +1193,12 @@ export function buildMcpServer(ctx: McpContext): McpServer {
         etag: z.string().optional(),
       },
     },
-    async ({ account_id, event_url, etag }) => {
-      try {
-        const acc = await requireCalendarAccount(ctx.userId, account_id);
-        const result = await deleteEvent(acc, event_url, etag);
-        return jsonResult(result);
-      } catch (e) {
-        return errorResult(e);
-      }
-    },
+    async (acc, { event_url, etag }) => jsonResult(await deleteEvent(acc, event_url, etag)),
   );
 
   // Subscribed calendars (iCalendar feeds). Read-only, configured by the
   // server owner in ICS_FEEDS. Feed addresses are never returned.
-  server.registerTool(
+  tool(
     "list_subscribed_calendars",
     {
       title: "List subscribed calendars",
@@ -1398,19 +1207,15 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       inputSchema: {},
     },
     async () => {
-      try {
-        const feeds = configuredFeeds();
-        return jsonResult({
-          subscribed_calendars: feeds.map((f) => ({ name: f.name, read_only: true })),
-          display_timezone: displayTz(),
-        });
-      } catch (e) {
-        return errorResult(e);
-      }
+      const feeds = configuredFeeds();
+      return jsonResult({
+        subscribed_calendars: feeds.map((f) => ({ name: f.name, read_only: true })),
+        display_timezone: displayTz(),
+      });
     },
   );
 
-  server.registerTool(
+  tool(
     "list_subscribed_events",
     {
       title: "List subscribed calendar events",
@@ -1426,36 +1231,32 @@ export function buildMcpServer(ctx: McpContext): McpServer {
       },
     },
     async ({ calendar, time_min, time_max }) => {
-      try {
-        const tMin = parseDate(time_min);
-        const tMax = parseDate(time_max);
-        if (!tMin || !tMax) throw new Error("time_min and time_max are required");
-        if (tMax <= tMin) throw new Error("time_max must be after time_min");
-        if (tMax.getTime() - tMin.getTime() > 400 * 86400_000) {
-          throw new Error("the window can be at most 400 days");
-        }
-        let feeds = configuredFeeds();
-        if (feeds.length === 0) {
-          throw new Error("No subscribed calendars are set up. The server owner adds them in the ICS_FEEDS variable.");
-        }
-        if (calendar) {
-          const f = findFeed(calendar);
-          if (!f) {
-            throw new Error(
-              `No subscribed calendar named "${calendar}". Known: ${feeds.map((x) => x.name).join(", ")}`,
-            );
-          }
-          feeds = [f];
-        }
-        const r = await listFeedEvents(feeds, tMin, tMax);
-        return untrustedResult(r);
-      } catch (e) {
-        return errorResult(e);
+      const tMin = parseDate(time_min);
+      const tMax = parseDate(time_max);
+      if (!tMin || !tMax) throw new Error("time_min and time_max are required");
+      if (tMax <= tMin) throw new Error("time_max must be after time_min");
+      if (tMax.getTime() - tMin.getTime() > 400 * 86400_000) {
+        throw new Error("the window can be at most 400 days");
       }
+      let feeds = configuredFeeds();
+      if (feeds.length === 0) {
+        throw new Error("No subscribed calendars are set up. The server owner adds them in the ICS_FEEDS variable.");
+      }
+      if (calendar) {
+        const f = findFeed(calendar);
+        if (!f) {
+          throw new Error(
+            `No subscribed calendar named "${calendar}". Known: ${feeds.map((x) => x.name).join(", ")}`,
+          );
+        }
+        feeds = [f];
+      }
+      const r = await listFeedEvents(feeds, tMin, tMax);
+      return untrustedResult(r);
     },
   );
 
-  server.registerTool(
+  calendarTool(
     "find_free_slots",
     {
       title: "Find free time slots",
@@ -1491,23 +1292,18 @@ export function buildMcpServer(ctx: McpContext): McpServer {
           .optional(),
       },
     },
-    async (args) => {
-      try {
-        const acc = await requireCalendarAccount(ctx.userId, args.account_id);
-        const tMin = parseDate(args.time_min);
-        const tMax = parseDate(args.time_max);
-        if (!tMin || !tMax) throw new Error("time_min and time_max are required");
-        const slots = await findFreeSlots(acc, {
-          calendarUrls: args.calendar_urls,
-          timeMin: tMin,
-          timeMax: tMax,
-          durationMinutes: args.duration_minutes,
-          workHours: args.work_hours,
-        });
-        return jsonResult({ free_slots: slots });
-      } catch (e) {
-        return errorResult(e);
-      }
+    async (acc, args) => {
+      const tMin = parseDate(args.time_min);
+      const tMax = parseDate(args.time_max);
+      if (!tMin || !tMax) throw new Error("time_min and time_max are required");
+      const slots = await findFreeSlots(acc, {
+        calendarUrls: args.calendar_urls,
+        timeMin: tMin,
+        timeMax: tMax,
+        durationMinutes: args.duration_minutes,
+        workHours: args.work_hours,
+      });
+      return jsonResult({ free_slots: slots });
     },
   );
 
