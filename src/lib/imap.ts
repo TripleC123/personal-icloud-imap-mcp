@@ -1,5 +1,6 @@
 import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
+import { differentReplyTo } from "./reply";
 import { decrypt } from "@/lib/crypto";
 import { viewMessage } from "@/lib/inline-images";
 import { assertKnownHost } from "@/lib/known-hosts";
@@ -152,6 +153,8 @@ export interface FullMessage {
   messageId: string | null;
   inReplyTo: string | null;
   references: string[];
+  /** Only when replies are asked to go somewhere other than the sender. */
+  replyTo?: string[];
   attachments: Array<{
     index: number;
     filename: string | null;
@@ -182,6 +185,7 @@ function messageFields(
     from: parsed.from?.text ?? null,
     to: addrList(parsed.to),
     cc: addrList(parsed.cc),
+    replyTo: differentReplyTo(parsed),
     date: parsed.date ? parsed.date.toISOString() : null,
     text,
     html,
@@ -227,20 +231,21 @@ export async function getMessage(
   acc: AccountLike,
   folder: string,
   uid: number,
-): Promise<FullMessage | null> {
+): Promise<(FullMessage & { parsed: ParsedMail }) | null> {
   return withImap(acc, async (client) => {
     const lock = await client.getMailboxLock(folder);
     try {
       const msg = await client.fetchOne(String(uid), { source: true, envelope: true }, { uid: true });
       if (!msg || !msg.source) return null;
       const parsed: ParsedMail = await simpleParser(msg.source);
-      return messageFields(
+      const fields = messageFields(
         msg.uid,
         parsed,
         typeof parsed.html === "string" ? parsed.html : null,
         parsed.text ?? null,
         parsed.attachments ?? [],
       );
+      return { ...fields, parsed };
     } finally {
       lock.release();
     }
@@ -571,6 +576,10 @@ export async function setMessageFlags(
   uids: number[],
   opts: { add?: string[]; remove?: string[] },
 ): Promise<FlagMutationResult> {
+  // A later cleanup by any mail app erases what carries this flag.
+  if (opts.add?.some((f) => f.toLowerCase() === "\\deleted")) {
+    throw new Error("the \\Deleted flag is not allowed: use delete_messages, which moves mail to Trash");
+  }
   return withImap(acc, async (client) => {
     const lock = await client.getMailboxLock(folder);
     try {
@@ -752,37 +761,31 @@ export async function saveToNamedFolder(
 
 export interface DeleteResult {
   deleted: number;
-  moved_to_trash: boolean;
-  trash_folder?: string | null;
+  moved_to_trash: true;
+  trash_folder: string;
 }
 
+/** Deleting means moving to Trash. Nothing here erases mail. */
 export async function deleteMessages(
   acc: AccountLike,
   folder: string,
   uids: number[],
-  opts: { permanent?: boolean } = {},
 ): Promise<DeleteResult> {
   return withImap(acc, async (client) => {
-    const range = uidRange(uids);
-    if (!opts.permanent) {
-      const trash = await findSpecialFolder(client, "\\Trash", acc.imapHost);
-      if (trash && trash !== folder) {
-        const lock = await client.getMailboxLock(folder);
-        try {
-          await client.messageMove(range, trash, { uid: true });
-        } finally {
-          lock.release();
-        }
-        return { deleted: uids.length, moved_to_trash: true, trash_folder: trash };
-      }
+    const trash = await findSpecialFolder(client, "\\Trash", acc.imapHost);
+    if (!trash) {
+      throw new Error("not deleted: no Trash folder was found, and mail is never erased for good");
+    }
+    if (trash === folder) {
+      throw new Error("not deleted: these are already in Trash. Empty the Trash in your mail app.");
     }
     const lock = await client.getMailboxLock(folder);
     try {
-      await client.messageDelete(range, { uid: true });
-      return { deleted: uids.length, moved_to_trash: false, trash_folder: null };
+      await client.messageMove(uidRange(uids), trash, { uid: true });
     } finally {
       lock.release();
     }
+    return { deleted: uids.length, moved_to_trash: true, trash_folder: trash };
   });
 }
 
@@ -806,6 +809,15 @@ export async function renameFolder(
 
 export async function deleteFolder(acc: AccountLike, path: string): Promise<{ path: string }> {
   return withImap(acc, async (client) => {
+    const all = await client.list();
+    const folder = all.find((f) => f.path === path);
+    if (folder?.delimiter && all.some((f) => f.path.startsWith(path + folder.delimiter))) {
+      throw new Error("not deleted: the folder has folders inside it");
+    }
+    const { messages } = await client.status(path, { messages: true });
+    if (messages !== 0) {
+      throw new Error("not deleted: the folder still holds mail. Move it out first.");
+    }
     await client.mailboxDelete(path);
     return { path };
   });
