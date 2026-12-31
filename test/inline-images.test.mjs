@@ -425,6 +425,33 @@ test("keys, encrypted text, long links and plain writing are not taken for encod
   }
 });
 
+test("a sentence between two encoded lines is never taken with them", async () => {
+  const L = bytes(900).toString("base64");
+  const entities = [..."Pay $900"].map((c) => `&#${c.charCodeAt(0)};`).join("");
+  for (const [type, body, shown] of [
+    ["html", `<p>${L}<br>< Pay $900 to 4471 ><br>${L}</p>`, /Pay \$900/],
+    ["html", `<p>${L} ${entities} ${L}</p>`, /(&#80;&#97;|Pa)/],
+    ["plain", `${L}\n<Pay $900 to 4471>\n${L}`, /<Pay \$900 to 4471>/],
+    ["plain", `${L}\n<https://example.com/unsub>\n${L}`, /example\.com\/unsub/],
+  ]) {
+    const v = await viewMessage(Buffer.from(`Content-Type: text/${type}\n\n${body}\n`));
+    assert.match(type === "html" ? v.html : v.text, shown, body.slice(-40));
+  }
+});
+
+test("long tokens in unusual web addresses stay whole", async () => {
+  const token = bytes(2400).toString("base64url");
+  for (const url of [
+    `https://example.com/f(1)/${token}`,
+    `https://example.com/${"a.".repeat(300)}b/${token}`,
+    `msteams://meeting/${token}`,
+    `/verify?${token}`,
+  ]) {
+    const v = await viewMessage(rawHtml(`<a href="${url}">open</a>`));
+    assert.ok(v.html.includes(url), url.slice(0, 30));
+  }
+});
+
 test("a very long run does not overflow the stack", async () => {
   const v = await viewMessage(Buffer.from(`Content-Type: text/plain\n\n${"aB3".repeat(7_000_000)}\n`));
   assert.ok(v.text.length < 100);
