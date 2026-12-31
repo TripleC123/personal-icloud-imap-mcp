@@ -199,7 +199,7 @@ const ENCODED_MIN = 2000;
 
 // What a page shows as nothing but space or quoting. Anything else between two
 // lines, a "<" in plain text included, may be writing.
-const LAYOUT = /<\/?(?:br|div|p|span|wbr|tr|td)(?=[\s/>])[^<>]*>|&(?:nbsp|gt|#(?:9|10|13|32|62|160));/gi;
+const LAYOUT = /<\/?(?:br|div|p|span|wbr|tr|td|li|font|b|i|code|tt|pre)(?=[\s/>])[^<>]*>|&(?:nbsp|gt|#(?:9|10|13|32|62|160));/gi;
 
 // What may stand between two lines of one encoded block: line ends, quoting and,
 // in HTML, layout tags.
@@ -207,14 +207,27 @@ function isGap(between: string, isHtml: boolean): boolean {
   return between.length <= 200 && /^[\s>|\\]*$/.test(isHtml ? between.replace(LAYOUT, "") : between);
 }
 
-// Whether a run is part of a web address, judged by what stands unbroken before
-// it. The look back is bounded: it happens once for every long block.
-function inLink(s: string, start: number): boolean {
-  let i = start;
-  while (i > 0 && start - i < 20000 && !/[\s"'<]/.test(s[i - 1])) i--;
-  // Three more characters: the run itself may begin with the "//".
-  const stretch = s.slice(i, start + 3);
-  return stretch.includes("://") || /^\/[^?#]*[?#]/.test(stretch);
+// Says whether a run is part of a web address, judged by what stands unbroken
+// before it: a scheme, or a relative path with a query, since the last "data:".
+// Runs are asked about in order, so the body is read once however many there are.
+function linkFinder(s: string): (start: number) => boolean {
+  const mark = /[\s"'<?#]|:\/\/|data:/gi;
+  let next = mark.exec(s);
+  let from = 0; // where the unbroken stretch begins
+  let link = false;
+  return (start) => {
+    // Three more characters: the run itself may begin with the "//".
+    for (; next && next.index < start + 3; next = mark.exec(s)) {
+      const found = next[0];
+      if (found === "://") link = true;
+      else if (found === "?" || found === "#") link ||= s[from] === "/";
+      else {
+        link = false;
+        if (found.length === 1) from = mark.lastIndex;
+      }
+    }
+    return link;
+  };
 }
 
 /**
@@ -225,6 +238,7 @@ function inLink(s: string, start: number): boolean {
 function omitEncoded(s: string, isHtml: boolean): string {
   const runs = [...s.matchAll(LONG_RUN)];
   const out: string[] = [];
+  const inLink = linkFinder(s);
   let done = 0;
   for (let i = 0; i < runs.length; ) {
     const first = runs[i];
@@ -252,7 +266,7 @@ function omitEncoded(s: string, isHtml: boolean): string {
     if (!/[a-z]/.test(block) || !/[A-Z]/.test(block) || !/[0-9]/.test(block)) continue;
     const before = s.slice(Math.max(0, first.index - 400), first.index);
     if (before.lastIndexOf("-----BEGIN ") > before.lastIndexOf("-----END ")) continue;
-    if (inLink(s, first.index)) continue;
+    if (inLink(first.index)) continue;
     out.push(s.slice(done, first.index), `omitted-data;size=${sizeLabel(Math.floor((length * 3) / 4))}`);
     done = endOf(last);
   }

@@ -439,6 +439,18 @@ test("a sentence between two encoded lines is never taken with them", async () =
   }
 });
 
+test("a link before encoded data does not protect it, and list or font lines are still one block", async () => {
+  const b64 = bytes(30_000).toString("base64");
+  for (const body of [
+    `<style>a{src:url(https://example.com/a.eot),url(data:font/woff2;base64,${b64})}</style>`,
+    `[https://example.com](data:application/pdf;base64,${b64})`,
+    b64.match(/.{1,76}/g).map((l) => `<li><font face="x">${l}</font></li>`).join(""),
+  ]) {
+    const v = await viewMessage(rawHtml(body));
+    assert.doesNotMatch(v.html, /[A-Za-z0-9+/]{77}/, body.slice(0, 40));
+  }
+});
+
 test("long tokens in unusual web addresses stay whole", async () => {
   const token = bytes(2400).toString("base64url");
   for (const url of [
