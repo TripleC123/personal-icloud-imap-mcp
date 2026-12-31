@@ -1010,7 +1010,7 @@ export function buildMcpServer(ctx: McpContext): McpServer {
     },
     async (acc) => {
       const calendars = await listCalendars(acc);
-      return jsonResult({ calendars });
+      return untrustedResult({ calendars });
     },
   );
 
