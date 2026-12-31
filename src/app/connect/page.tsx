@@ -79,13 +79,9 @@ export default function ConnectPage() {
               The <em>Test</em> button on the list must turn green for both IMAP and SMTP.
             </li>
             <li>
-              Gmail / Google Workspace: create an{" "}
-              <a
-                href="https://myaccount.google.com/apppasswords"
-                target="_blank"
-                rel="noreferrer"
-              >
-                app password
+              iCloud: create an{" "}
+              <a href="https://account.apple.com" target="_blank" rel="noreferrer">
+                app-specific password
               </a>
               .
             </li>

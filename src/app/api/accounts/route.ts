@@ -5,6 +5,7 @@ import { mailAccounts } from "@/lib/db/schema";
 import { getCurrentUserRowId } from "@/lib/auth/clerk";
 import { encrypt } from "@/lib/crypto";
 import { sanitizeSignatureHtml } from "@/lib/smtp";
+import { unknownMailHost } from "@/lib/account-destination";
 import { accountCreateSchema } from "@/lib/validation/account";
 
 export async function GET() {
@@ -42,6 +43,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: parsed.error.format() }, { status: 400 });
   }
   const input = parsed.data;
+  const refusal = unknownMailHost(input);
+  if (refusal) return NextResponse.json(refusal, { status: 400 });
 
   if (input.isDefault) {
     await db

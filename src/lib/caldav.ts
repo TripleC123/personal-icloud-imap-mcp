@@ -1,4 +1,5 @@
 import { DAVClient, type DAVCalendar, type DAVCalendarObject } from "tsdav";
+import { parseCaldavUrl } from "@/lib/known-hosts";
 import ICAL from "ical.js";
 import { decrypt } from "@/lib/crypto";
 import type { CalendarAccount } from "@/lib/db/schema";
@@ -30,7 +31,8 @@ export type CalendarAccountLike = Pick<
   "caldavUrl" | "username" | "passwordEnc"
 >;
 
-function buildClient(acc: CalendarAccountLike): DAVClient {
+function buildClient(acc: CalendarAccountLike, onRefused: (why: Error) => void): DAVClient {
+  parseCaldavUrl(acc.caldavUrl);
   return new DAVClient({
     serverUrl: acc.caldavUrl,
     credentials: {
@@ -39,6 +41,17 @@ function buildClient(acc: CalendarAccountLike): DAVClient {
     },
     authMethod: "Basic",
     defaultAccountType: "caldav",
+    // The server names the next addresses to ask (redirects, principal, home,
+    // calendars). Each is checked before the password is sent to it.
+    fetch: async (input, init) => {
+      try {
+        parseCaldavUrl(input instanceof Request ? input.url : String(input));
+      } catch (e) {
+        onRefused(e as Error);
+        throw e;
+      }
+      return fetch(input, init);
+    },
   });
 }
 
@@ -46,8 +59,14 @@ export async function withDav<T>(
   acc: CalendarAccountLike,
   fn: (client: DAVClient) => Promise<T>,
 ): Promise<T> {
-  const client = buildClient(acc);
-  await client.login();
+  let refused: Error | undefined;
+  const client = buildClient(acc, (why) => (refused ??= why));
+  try {
+    await client.login();
+  } catch (e) {
+    // tsdav hides why discovery failed.
+    throw refused ?? e;
+  }
   // tsdav uses ephemeral fetch under the hood — no teardown required.
   return fn(client);
 }

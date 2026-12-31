@@ -1,3 +1,4 @@
+import { assertKnownHost } from "@/lib/known-hosts";
 import nodemailer, { type SendMailOptions } from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer";
 import DOMPurify from "isomorphic-dompurify";
@@ -46,10 +47,13 @@ function buildFromAddress(acc: SmtpAccountLike): string | { name: string; addres
 }
 
 function buildTransport(acc: SmtpAccountLike) {
+  assertKnownHost("smtp", acc.smtpHost);
   return nodemailer.createTransport({
     host: acc.smtpHost,
     port: acc.smtpPort,
     secure: acc.smtpSecure,
+    // Without implicit TLS, never sign in unless STARTTLS succeeds.
+    requireTLS: !acc.smtpSecure,
     auth: {
       user: acc.smtpUser,
       pass: decrypt(acc.smtpPasswordEnc),

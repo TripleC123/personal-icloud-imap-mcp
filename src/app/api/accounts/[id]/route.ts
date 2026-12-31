@@ -5,6 +5,7 @@ import { mailAccounts } from "@/lib/db/schema";
 import { getCurrentUserRowId } from "@/lib/auth/clerk";
 import { encrypt } from "@/lib/crypto";
 import { sanitizeSignatureHtml } from "@/lib/smtp";
+import { planMailUpdate } from "@/lib/account-destination";
 import { accountUpdateSchema } from "@/lib/validation/account";
 
 export async function GET(
@@ -39,11 +40,20 @@ export async function PATCH(
   const input = parsed.data;
 
   const [existing] = await db
-    .select({ id: mailAccounts.id })
+    .select({
+      imapHost: mailAccounts.imapHost,
+      imapPort: mailAccounts.imapPort,
+      smtpHost: mailAccounts.smtpHost,
+      smtpPort: mailAccounts.smtpPort,
+    })
     .from(mailAccounts)
     .where(and(eq(mailAccounts.id, id), eq(mailAccounts.userId, userId)))
     .limit(1);
   if (!existing) return NextResponse.json({ error: "not found" }, { status: 404 });
+
+  // Decided before any write, so a refused request changes nothing.
+  const destination = planMailUpdate(existing, input);
+  if (destination.refusal) return NextResponse.json(destination.refusal, { status: 400 });
 
   if (input.isDefault) {
     await db
@@ -52,17 +62,13 @@ export async function PATCH(
       .where(eq(mailAccounts.userId, userId));
   }
 
-  const patch: Record<string, unknown> = { updatedAt: new Date() };
+  const patch: Record<string, unknown> = { updatedAt: new Date(), ...destination.patch };
   if (input.label !== undefined) patch.label = input.label;
   if (input.email !== undefined) patch.email = input.email;
   if (input.fromName !== undefined) patch.fromName = input.fromName?.trim() || null;
-  if (input.imapHost !== undefined) patch.imapHost = input.imapHost;
-  if (input.imapPort !== undefined) patch.imapPort = input.imapPort;
   if (input.imapSecure !== undefined) patch.imapSecure = input.imapSecure;
   if (input.imapUser !== undefined) patch.imapUser = input.imapUser;
   if (input.imapPassword) patch.imapPasswordEnc = encrypt(input.imapPassword);
-  if (input.smtpHost !== undefined) patch.smtpHost = input.smtpHost;
-  if (input.smtpPort !== undefined) patch.smtpPort = input.smtpPort;
   if (input.smtpSecure !== undefined) patch.smtpSecure = input.smtpSecure;
   if (input.smtpUser !== undefined) patch.smtpUser = input.smtpUser;
   if (input.smtpPassword) patch.smtpPasswordEnc = encrypt(input.smtpPassword);

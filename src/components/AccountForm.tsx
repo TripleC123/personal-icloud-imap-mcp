@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { SignatureEditor } from "./SignatureEditor";
 import { WritingStyleEditor } from "./WritingStyleEditor";
+import { ICLOUD, normalizeHost } from "@/lib/known-hosts";
 import type { WritingStyle } from "@/lib/writing-style";
 
 export interface AccountFormValues {
@@ -44,83 +45,6 @@ const empty: AccountFormValues = {
   isDefault: false,
 };
 
-type Preset = {
-  id: string;
-  name: string;
-  imapHost: string;
-  imapPort: number;
-  imapSecure: boolean;
-  smtpHost: string;
-  smtpPort: number;
-  smtpSecure: boolean;
-  hint?: string;
-};
-
-const PRESETS: Preset[] = [
-  {
-    id: "gmail",
-    name: "Gmail / Workspace",
-    imapHost: "imap.gmail.com",
-    imapPort: 993,
-    imapSecure: true,
-    smtpHost: "smtp.gmail.com",
-    smtpPort: 465,
-    smtpSecure: true,
-    hint: "Use an app password: myaccount.google.com/apppasswords",
-  },
-  {
-    id: "outlook",
-    name: "Outlook / Microsoft 365",
-    imapHost: "outlook.office365.com",
-    imapPort: 993,
-    imapSecure: true,
-    smtpHost: "smtp.office365.com",
-    smtpPort: 587,
-    smtpSecure: false,
-  },
-  {
-    id: "icloud",
-    name: "iCloud",
-    imapHost: "imap.mail.me.com",
-    imapPort: 993,
-    imapSecure: true,
-    smtpHost: "smtp.mail.me.com",
-    smtpPort: 587,
-    smtpSecure: false,
-    hint: "Requires an Apple app-specific password.",
-  },
-  {
-    id: "yahoo",
-    name: "Yahoo Mail",
-    imapHost: "imap.mail.yahoo.com",
-    imapPort: 993,
-    imapSecure: true,
-    smtpHost: "smtp.mail.yahoo.com",
-    smtpPort: 465,
-    smtpSecure: true,
-  },
-  {
-    id: "fastmail",
-    name: "Fastmail",
-    imapHost: "imap.fastmail.com",
-    imapPort: 993,
-    imapSecure: true,
-    smtpHost: "smtp.fastmail.com",
-    smtpPort: 465,
-    smtpSecure: true,
-  },
-  {
-    id: "ovh",
-    name: "OVH",
-    imapHost: "ssl0.ovh.net",
-    imapPort: 993,
-    imapSecure: true,
-    smtpHost: "ssl0.ovh.net",
-    smtpPort: 465,
-    smtpSecure: true,
-  },
-];
-
 function portSecureWarning(port: number, secure: boolean): string | null {
   if (secure && (port === 587 || port === 25)) {
     return `Port ${port} with SSL/TLS enabled is usually wrong. Uncheck SSL/TLS (STARTTLS) or switch to port 465.`;
@@ -154,19 +78,18 @@ export function AccountForm({
     setValues((s) => ({ ...s, [key]: v }));
   }
 
-  function applyPreset(id: string) {
-    const p = PRESETS.find((x) => x.id === id);
-    if (!p) return;
-    setValues((s) => ({
-      ...s,
-      imapHost: p.imapHost,
-      imapPort: p.imapPort,
-      imapSecure: p.imapSecure,
-      smtpHost: p.smtpHost,
-      smtpPort: p.smtpPort,
-      smtpSecure: p.smtpSecure,
-    }));
+  function applyPreset() {
+    const { caldavUrl: _calendar, ...mail } = ICLOUD;
+    setValues((s) => ({ ...s, ...mail }));
   }
+
+  // A changed server or port needs that password typed again.
+  const moved = (kind: "imap" | "smtp") =>
+    mode === "edit" &&
+    (normalizeHost(values[`${kind}Host`]) !== normalizeHost(initial?.[`${kind}Host`] ?? "") ||
+      values[`${kind}Port`] !== initial?.[`${kind}Port`]);
+  const imapMoved = moved("imap");
+  const smtpMoved = moved("smtp");
 
   const imapWarn = portSecureWarning(values.imapPort, values.imapSecure);
   const smtpWarn = portSecureWarning(values.smtpPort, values.smtpSecure);
@@ -188,7 +111,9 @@ export function AccountForm({
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error ? JSON.stringify(body.error) : `HTTP ${res.status}`);
+        throw new Error(
+          typeof body.error === "string" ? body.error : body.error ? JSON.stringify(body.error) : `HTTP ${res.status}`,
+        );
       }
       router.push("/accounts");
       router.refresh();
@@ -232,19 +157,12 @@ export function AccountForm({
         <div className="card" style={{ marginBottom: 16 }}>
           <h3 style={{ marginBottom: 8 }}>Provider preset</h3>
           <p className="muted" style={{ fontSize: 13, marginBottom: 12 }}>
-            Pre-fills hosts, ports and SSL/TLS. You can tweak anything afterwards.
+            This app only connects to iCloud. Requires an Apple app-specific password.
           </p>
           <div className="row" style={{ gap: 8 }}>
-            {PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className="btn btn-sm"
-                onClick={() => applyPreset(p.id)}
-              >
-                {p.name}
-              </button>
-            ))}
+            <button type="button" className="btn btn-sm" onClick={applyPreset}>
+              iCloud
+            </button>
           </div>
         </div>
       )}
@@ -257,7 +175,7 @@ export function AccountForm({
             className="input"
             value={values.label}
             onChange={(e) => update("label", e.target.value)}
-            placeholder="Personal Gmail"
+            placeholder="Personal iCloud"
             required
           />
         </div>
@@ -302,7 +220,7 @@ export function AccountForm({
               className="input"
               value={values.imapHost}
               onChange={(e) => update("imapHost", e.target.value)}
-              placeholder="imap.gmail.com"
+              placeholder="imap.mail.me.com"
               required
             />
           </div>
@@ -327,14 +245,21 @@ export function AccountForm({
           />
         </div>
         <div className="field">
-          <label>Password {mode === "edit" && <span className="hint">(leave empty to keep)</span>}</label>
+          <label>
+            Password{" "}
+            {mode === "edit" && (
+              <span className="hint">
+                {imapMoved ? "(server changed: type the password again)" : "(leave empty to keep)"}
+              </span>
+            )}
+          </label>
           <input
             className="input"
             type="password"
             value={values.imapPassword}
             onChange={(e) => update("imapPassword", e.target.value)}
             autoComplete="new-password"
-            required={mode === "create"}
+            required={mode === "create" || imapMoved}
           />
         </div>
         <label className="checkbox-row">
@@ -361,7 +286,7 @@ export function AccountForm({
               className="input"
               value={values.smtpHost}
               onChange={(e) => update("smtpHost", e.target.value)}
-              placeholder="smtp.gmail.com"
+              placeholder="smtp.mail.me.com"
               required
             />
           </div>
@@ -386,14 +311,21 @@ export function AccountForm({
           />
         </div>
         <div className="field">
-          <label>Password {mode === "edit" && <span className="hint">(leave empty to keep)</span>}</label>
+          <label>
+            Password{" "}
+            {mode === "edit" && (
+              <span className="hint">
+                {smtpMoved ? "(server changed: type the password again)" : "(leave empty to keep)"}
+              </span>
+            )}
+          </label>
           <input
             className="input"
             type="password"
             value={values.smtpPassword}
             onChange={(e) => update("smtpPassword", e.target.value)}
             autoComplete="new-password"
-            required={mode === "create"}
+            required={mode === "create" || smtpMoved}
           />
         </div>
         <label className="checkbox-row">

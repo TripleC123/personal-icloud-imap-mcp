@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { calendarAccounts } from "@/lib/db/schema";
 import { getCurrentUserRowId } from "@/lib/auth/clerk";
 import { encrypt } from "@/lib/crypto";
+import { unknownCaldavUrl } from "@/lib/account-destination";
 import { calendarAccountCreateSchema } from "@/lib/validation/calendarAccount";
 
 export async function GET() {
@@ -33,6 +34,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: parsed.error.format() }, { status: 400 });
   }
   const input = parsed.data;
+  const refusal = unknownCaldavUrl(input.caldavUrl);
+  if (refusal) return NextResponse.json(refusal, { status: 400 });
 
   if (input.isDefault) {
     await db
