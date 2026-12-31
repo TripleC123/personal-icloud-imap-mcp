@@ -130,6 +130,17 @@ test("the app name is cleaned and cut short", () => {
   assert.equal(cleanName("Cla\u202eude\u0000\n  app"), "Cla ude app");
   assert.equal(cleanName("x".repeat(200)).length, 60);
   assert.equal(cleanName(" \u200b "), null);
+  assert.equal(cleanName("\u3164"), null);
+});
+
+test("no page can be framed, including the other addresses Next serves it at", async () => {
+  const { default: config } = await import("../next.config.ts");
+  const [rule] = await config.headers();
+  assert.equal(rule.source, "/:path*");
+  assert.deepEqual(
+    rule.headers.map((h) => h.value),
+    ["DENY", "frame-ancestors 'none'"],
+  );
 });
 
 test("only Claude https callbacks are allowed", () => {

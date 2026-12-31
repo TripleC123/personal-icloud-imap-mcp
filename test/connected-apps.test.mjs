@@ -3,6 +3,7 @@
 // database's own locking is not exercised here.
 import "./hooks.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { registerHooks } from "node:module";
 import { beforeEach, mock, test } from "node:test";
 
@@ -80,7 +81,16 @@ test("a renewal locks first and gives nothing if its token was revoked", async (
   assert.equal(log.some((e) => e.op === "insert"), false);
 });
 
-test("a renewal with the wrong app id changes nothing", async () => {
+test("a renewal only takes a live token of the same app", async () => {
+  updated = [];
+  await refreshTokenPair("r", "mcp_a");
+  const { sql } = log[1];
+  assert.match(sql, /"refresh_token_hash" = \$1 and .*"client_id" = \$2/);
+  assert.match(sql, /"revoked_at" is null/);
+  assert.match(sql, /"refresh_expires_at" > \$3/);
+});
+
+test("a renewal with no matching token changes nothing", async () => {
   found = undefined;
   assert.equal(await refreshTokenPair("r", "mcp_other"), null);
   assert.deepEqual(log, []);
@@ -91,6 +101,24 @@ test("a good renewal returns a new pair", async () => {
   const pair = await refreshTokenPair("r", "mcp_a");
   assert.ok(pair.access_token && pair.refresh_token);
   assert.equal(log.at(-1).values.accessTokenHash, sha256(pair.access_token));
+});
+
+test("a code is refused for another app or callback", async () => {
+  const verifier = "v";
+  const row = {
+    userId: "user-1",
+    clientId: "mcp_a",
+    redirectUri: "https://claude.ai/cb",
+    codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
+    codeChallengeMethod: "S256",
+    scope: null,
+  };
+  updated = [row];
+  const input = { code: "c", clientId: "mcp_a", redirectUri: row.redirectUri, verifier };
+  assert.equal(await exchangeAuthCode({ ...input, clientId: "mcp_other" }), null);
+  assert.equal(await exchangeAuthCode({ ...input, redirectUri: "https://claude.ai/other" }), null);
+  assert.equal(log.some((e) => e.op === "insert"), false);
+  assert.ok(await exchangeAuthCode(input));
 });
 
 test("a code exchange locks first, and a wrong verifier still uses the code up", async () => {
@@ -107,5 +135,7 @@ test("a code exchange locks first, and a wrong verifier still uses the code up",
   assert.equal(await exchangeAuthCode(input), null);
   lockedFirst();
   assert.ok(log[1].values.consumedAt);
+  assert.match(log[1].sql, /"consumed_at" is null/);
+  assert.match(log[1].sql, /"expires_at" > \$2/);
   assert.equal(log.some((e) => e.op === "insert"), false);
 });

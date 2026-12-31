@@ -67,7 +67,7 @@ export async function checkAuthorizeRequest(p: {
 
 /** The app picks its own name: drop control and direction-changing characters, and cut it short. */
 export function cleanName(name: string | null): string | null {
-  const s = (name ?? "").replace(/[\p{C}\p{Z}]+/gu, " ").trim();
+  const s = (name ?? "").replace(/[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}]+/gu, " ").trim();
   return s ? [...s].slice(0, 60).join("") : null;
 }
 
