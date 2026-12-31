@@ -9,6 +9,7 @@ import {
   parseFloatingIso,
   utcToLocalParts,
 } from "@/lib/caldav-tz";
+import { EventReader, slices, within } from "@/lib/event-reader";
 
 // Design notes
 // ------------
@@ -25,6 +26,9 @@ import {
 // expandRecurring=true to have the server walk ICAL.Event#iterator() bounded
 // by the requested range; each occurrence's local components are reconverted
 // to UTC through the master's TZID, or the override's own if it has one.
+//
+// Working out a repeat, a time in the file's own timezone or a duration can loop
+// for ever in ical.js, so that is only done inside EventReader or within().
 
 export type CalendarAccountLike = Pick<
   CalendarAccount,
@@ -332,6 +336,7 @@ function findVEvent(comp: ICAL.Component): ICAL.Component | null {
 function normalizeFromObject(
   obj: DAVCalendarObject,
   calendarUrl: string,
+  withTimes = true,
 ): NormalizedEvent | null {
   const data = typeof obj.data === "string" ? obj.data : null;
   if (!data) return null;
@@ -343,7 +348,7 @@ function normalizeFromObject(
   }
   const vevent = findVEvent(comp);
   if (!vevent) return null;
-  const event = new ICAL.Event(vevent);
+  const event = new ICAL.Event(vevent, withTimes ? undefined : { exceptions: [] });
   const startProp = vevent.getFirstProperty("dtstart");
   const endProp = vevent.getFirstProperty("dtend");
   const allDay = startProp
@@ -354,7 +359,7 @@ function normalizeFromObject(
   const rruleProp = vevent.getFirstProperty("rrule");
   const rrule = rruleProp ? rruleProp.getFirstValue()?.toString() ?? null : null;
   const recurrenceProp = vevent.getFirstProperty("recurrence-id");
-  const recurrenceId = recurrenceProp
+  const recurrenceId = recurrenceProp && withTimes
     ? timeToIsoUtc(event.recurrenceId, readTzid(recurrenceProp) ?? tzid)
     : null;
   const sequenceVal = vevent.getFirstPropertyValue("sequence");
@@ -368,10 +373,10 @@ function normalizeFromObject(
     summary: event.summary ?? null,
     description: event.description ?? null,
     location: event.location ?? null,
-    start: timeToIsoUtc(event.startDate, tzid),
-    end: timeToIsoUtc(event.endDate, readTzid(endProp) ?? tzid),
-    startLocal: timeToLocalIso(event.startDate, tzid),
-    endLocal: timeToLocalIso(event.endDate, readTzid(endProp) ?? tzid),
+    start: withTimes ? timeToIsoUtc(event.startDate, tzid) : null,
+    end: withTimes ? timeToIsoUtc(event.endDate, readTzid(endProp) ?? tzid) : null,
+    startLocal: withTimes ? timeToLocalIso(event.startDate, tzid) : null,
+    endLocal: withTimes ? timeToLocalIso(event.endDate, readTzid(endProp) ?? tzid) : null,
     tz: tzid,
     allDay,
     rrule,
@@ -380,11 +385,23 @@ function normalizeFromObject(
     attendees: readAttendees(vevent),
     status: (vevent.getFirstPropertyValue("status") as string | null) ?? null,
     sequence: typeof sequenceVal === "number" ? sequenceVal : null,
-    lastModified: lastMod
+    lastModified: lastMod && withTimes
       ? timeToIsoUtc(lastMod.getFirstValue() as ICAL.Time, null)
       : null,
-    created: created ? timeToIsoUtc(created.getFirstValue() as ICAL.Time, null) : null,
+    created: created && withTimes ? timeToIsoUtc(created.getFirstValue() as ICAL.Time, null) : null,
   };
+}
+
+/** The event, without its times if those cannot be worked out. */
+async function readEvent(
+  reader: EventReader,
+  obj: DAVCalendarObject,
+  calendarUrl: string,
+): Promise<NormalizedEvent | null> {
+  const source = String(obj.data);
+  const event = await reader.read(source, obj.url, () => normalizeFromObject(obj, calendarUrl));
+  if (event !== undefined) return event;
+  return (await reader.read(`no times\n${source}`, obj.url, () => normalizeFromObject(obj, calendarUrl, false))) ?? null;
 }
 
 function timeAsUtcDate(t: ICAL.Time, tzid: string | null): Date {
@@ -417,14 +434,14 @@ const MAX_OCCURRENCES = 2_000;
 // How far past the window to look for slots that an override moved into it.
 const MAX_LOOKAHEAD_MS = 5 * 366 * 86_400_000;
 
-function expandOccurrences(
+function* expandOccurrences(
   obj: DAVCalendarObject,
   calendarUrl: string,
   rangeStart: Date,
   rangeEnd: Date,
   // Told when a listed occurrence takes its times from an override.
   onOverride?: () => void,
-): ExpandedOccurrence[] {
+): Generator<void, ExpandedOccurrence[]> {
   const data = typeof obj.data === "string" ? obj.data : null;
   if (!data) return [];
   let comp: ICAL.Component;
@@ -466,16 +483,31 @@ function expandOccurrences(
   // past the window up to the last overridden slot (plus a day, as this ignores
   // timezones).
   let lastSlot = rangeEnd.getTime();
+  const overriddenDays = new Set<number>();
   for (const o of Object.values(event.exceptions)) {
     const at = (o.recurrenceId as Partial<ICAL.Time> | null)?.toUnixTime?.();
-    if (at !== undefined) lastSlot = Math.max(lastSlot, (at + 86_400) * 1000);
+    if (at === undefined) continue;
+    lastSlot = Math.max(lastSlot, (at + 86_400) * 1000);
+    for (let d = -2; d <= 2; d++) overriddenDays.add(Math.floor(at / 86_400) + d);
   }
   lastSlot = Math.min(lastSlot, rangeEnd.getTime() + MAX_LOOKAHEAD_MS);
+
+  // Slots that end days before the window need no exact times, which are slow to
+  // work out. The two days leave room for any timezone. An override for all
+  // later slots can move them anywhere, so then none are skipped.
+  const skipBefore =
+    event.rangeExceptions.length > 0
+      ? -Infinity
+      : rangeStart.getTime() - Math.max(0, event.duration.toSeconds()) * 1000 - 2 * 86_400_000;
 
   const iterator = event.iterator();
   let next = iterator.next();
   let slots = 0;
+  const pause = slices();
   for (; next && slots < MAX_SLOTS && out.length < MAX_OCCURRENCES; next = iterator.next(), slots++) {
+    if (pause()) yield;
+    const roughly = Date.UTC(next.year, next.month - 1, next.day, next.hour, next.minute, next.second);
+    if (roughly < skipBefore && !overriddenDays.has(Math.floor(roughly / 86_400_000))) continue;
     const slot = timeAsUtcDate(next, tzid);
     try {
       const { item, startDate, endDate } = event.getOccurrenceDetails(next);
@@ -536,6 +568,16 @@ export interface ListEventsResult {
   occurrences?: ExpandedOccurrence[];
 }
 
+const readOccurrences = (
+  reader: EventReader,
+  o: DAVCalendarObject,
+  opts: ListEventsOptions,
+  onOverride?: () => void,
+) =>
+  reader.read(`repeats\n${o.data}`, o.url, () =>
+    expandOccurrences(o, opts.calendarUrl, opts.timeMin, opts.timeMax, onOverride),
+  );
+
 // iCloud leaves a repeating event out when the window holds only the new time of
 // a moved occurrence, but not when it also holds an ordinary one. So look again
 // this far around the window. 18 days reach an ordinary slot from anywhere in an
@@ -551,6 +593,7 @@ async function fetchMovedIntoWindow(
   calendar: DAVCalendar,
   found: DAVCalendarObject[],
   opts: ListEventsOptions,
+  reader: EventReader,
 ): Promise<{ object: DAVCalendarObject; occurrences: ExpandedOccurrence[] }[]> {
   const min = opts.timeMin.getTime();
   const max = opts.timeMax.getTime();
@@ -569,18 +612,15 @@ async function fetchMovedIntoWindow(
   for (const object of nearby) {
     // Without an override nothing was moved, and the server's answer stands.
     if (typeof object.data !== "string" || !/^RECURRENCE-ID[;:]/im.test(object.data)) continue;
-    try {
-      // Unmoved occurrences alone are no reason to overrule the server, which
-      // may read all-day dates in another timezone than we do.
-      let overridden = false;
-      const occurrences = expandOccurrences(object, opts.calendarUrl, opts.timeMin, opts.timeMax, () => {
-        overridden = true;
-      });
-      if (overridden) moved.push({ object, occurrences });
-    } catch {
-      // The server did not list this event, so it must not fail the query.
-      console.warn(`Could not check an event near the window: ${object.url}`);
-    }
+    // Unmoved occurrences alone are no reason to overrule the server, which
+    // may read all-day dates in another timezone than we do.
+    let overridden = false;
+    const occurrences = await readOccurrences(reader, object, opts, () => {
+      overridden = true;
+    });
+    // One that takes too long may be in the window, so it is listed without
+    // occurrences, as it is when the server returns it.
+    if (occurrences ? overridden : reader.tooSlow.has(object.url)) moved.push({ object, occurrences: occurrences ?? [] });
   }
   return moved;
 }
@@ -588,6 +628,7 @@ async function fetchMovedIntoWindow(
 export async function listEvents(
   acc: CalendarAccountLike,
   opts: ListEventsOptions,
+  reader = new EventReader(),
 ): Promise<ListEventsResult> {
   return withDav(acc, async (client) => {
     const calendar = await findCalendar(client, opts.calendarUrl);
@@ -598,18 +639,16 @@ export async function listEvents(
         end: opts.timeMax.toISOString(),
       },
     });
-    const moved = await fetchMovedIntoWindow(client, calendar, objects, opts);
+    const moved = await fetchMovedIntoWindow(client, calendar, objects, opts, reader);
     const events: NormalizedEvent[] = [];
     for (const o of [...objects, ...moved.map((m) => m.object)]) {
-      const n = normalizeFromObject(o, opts.calendarUrl);
+      const n = await readEvent(reader, o, opts.calendarUrl);
       if (n) events.push(n);
     }
     if (!opts.expandRecurring) return { events };
     const occurrences: ExpandedOccurrence[] = [];
     for (const o of objects) {
-      occurrences.push(
-        ...expandOccurrences(o, opts.calendarUrl, opts.timeMin, opts.timeMax),
-      );
+      occurrences.push(...((await readOccurrences(reader, o, opts)) ?? []));
     }
     for (const m of moved) occurrences.push(...m.occurrences);
     return { events, occurrences };
@@ -634,7 +673,7 @@ export async function getEvent(
     });
     const obj = objects[0];
     if (!obj) return null;
-    const n = normalizeFromObject(obj, calendarUrl);
+    const n = await readEvent(new EventReader(), obj, calendarUrl);
     if (!n) return null;
     return { event: n, raw: typeof obj.data === "string" ? obj.data : "" };
   });
@@ -987,11 +1026,14 @@ export async function updateEvent(
     if (!obj || typeof obj.data !== "string") {
       throw new Error("event not found");
     }
-    const comp = parseVCalendar(obj.data);
-    const vevent = findVEvent(comp);
-    if (!vevent) throw new Error("VEVENT not found in calendar object");
-    applyPatch(vevent, patch);
-    const newData = comp.toString();
+    const data = obj.data;
+    const newData = within(1_000, () => {
+      const comp = parseVCalendar(data);
+      const vevent = findVEvent(comp);
+      if (!vevent) throw new Error("VEVENT not found in calendar object");
+      applyPatch(vevent, patch);
+      return comp.toString();
+    });
     const res = await client.updateCalendarObject({
       calendarObject: { url: target, etag, data: newData },
     });
@@ -1142,13 +1184,14 @@ export async function findFreeSlots(
   opts: FindFreeSlotsOptions,
 ): Promise<FreeSlot[]> {
   const busy: BusyInterval[] = [];
+  const reader = new EventReader(); // one time limit for all calendars
   for (const url of opts.calendarUrls) {
     const { occurrences } = await listEvents(acc, {
       calendarUrl: url,
       timeMin: opts.timeMin,
       timeMax: opts.timeMax,
       expandRecurring: true,
-    });
+    }, reader);
     for (const o of occurrences ?? []) {
       busy.push({
         start: new Date(o.start).getTime(),
