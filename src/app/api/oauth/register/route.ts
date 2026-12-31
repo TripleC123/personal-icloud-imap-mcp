@@ -1,25 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { registerClient } from "@/lib/auth/oauth";
+import { isAllowedRedirect } from "@/lib/auth/redirects";
 
 export const dynamic = "force-dynamic";
-
-// Only Claude's own https callbacks (claude.ai or claude.com) may register.
-function isAllowedRedirect(u: string): boolean {
-  try {
-    const url = new URL(u);
-    if (url.protocol !== "https:") return false;
-    const h = url.hostname;
-    return (
-      h === "claude.ai" ||
-      h === "claude.com" ||
-      h.endsWith(".claude.ai") ||
-      h.endsWith(".claude.com")
-    );
-  } catch {
-    return false;
-  }
-}
 
 const schema = z.object({
   redirect_uris: z.array(z.string().url()).min(1),

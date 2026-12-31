@@ -4,6 +4,17 @@ const config: NextConfig = {
   output: "standalone",
   // The quoting thread in lib/quote.ts loads these by name at run time.
   serverExternalPackages: ["imapflow", "nodemailer", "mailparser", "isomorphic-dompurify"],
+  // Nobody may put the approval screen inside their own page. No form-action
+  // here: Chrome would then block the redirect back to the app.
+  headers: async () => [
+    {
+      source: "/api/oauth/authorize",
+      headers: [
+        { key: "X-Frame-Options", value: "DENY" },
+        { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+      ],
+    },
+  ],
 };
 
 export default config;

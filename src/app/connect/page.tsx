@@ -1,10 +1,22 @@
 import Link from "next/link";
 import { ConnectGuide } from "@/components/ConnectGuide";
+import { ConnectedApps } from "@/components/ConnectedApps";
 import { CopyBlock } from "@/components/CopyButton";
+import { getCurrentUserRowId } from "@/lib/auth/clerk";
+import { cleanName } from "@/lib/auth/consent";
+import { listConnectedApps } from "@/lib/auth/oauth";
 
 export const dynamic = "force-dynamic";
 
-export default function ConnectPage() {
+export default async function ConnectPage() {
+  const day = (d: Date | null) => d?.toISOString().slice(0, 10) ?? "unknown";
+  const apps = (await listConnectedApps(await getCurrentUserRowId())).map((a) => ({
+    clientId: a.clientId,
+    name: cleanName(a.name) ?? "No name given",
+    hosts: [...new Set((a.redirectUris ?? []).map((u) => new URL(u).hostname))].join(", ") || "unknown",
+    connected: day(a.connectedAt),
+    renewed: day(a.renewedAt),
+  }));
   const baseUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
   const mcpUrl = `${baseUrl}/api/mcp`;
 
@@ -32,9 +44,14 @@ export default function ConnectPage() {
           </div>
           <CopyBlock value={mcpUrl} />
           <p className="muted" style={{ fontSize: 13, marginTop: 10 }}>
-            This URL is all you need: conformant MCP clients discover the authorization
-            server, register via DCR, and run the OAuth flow automatically.
+            Add this URL in Claude as a custom connector. Adding a new one only works while
+            the server owner has registration turned on.
           </p>
+        </div>
+
+        <div className="card">
+          <h3 style={{ marginBottom: 8 }}>Connected apps</h3>
+          <ConnectedApps apps={apps} />
         </div>
 
         <div className="card">
