@@ -96,8 +96,8 @@ test("a folder that refuses everything is named and soon left", async () => {
   const r = await find(1, { crossFolder: true });
   assert.deepEqual(r.found, ["INBOX 1", "Good 3"]);
   assert.deepEqual(r.foldersNotSearched, ["Bad"]);
-  // Two different ids, the first of them in both headers.
-  assert.equal(count("Bad", "one"), 3);
+  // Three different ids, each asked in both headers until the third is refused.
+  assert.equal(count("Bad", "one"), 5);
   assert.equal(count("Good", "one"), 0);
 });
 

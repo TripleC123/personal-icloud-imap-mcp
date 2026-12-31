@@ -174,12 +174,14 @@ test("words of the HTML are compared with their neighbours, and as the reader se
   assert.deepEqual(htmlOnlyWords("<p>Hello <!--> now</p><p>there</p>", "Hello there"), ["hello now there"]);
   assert.deepEqual(htmlOnlyWords("<p>We do not approve it. Do not reply.</p>", "We do approve it. Do not reply."), ["we do not approve it do"]);
   assert.deepEqual(htmlOnlyWords("<ol><li>Go</li></ol>", "1. Go"), []);
+  assert.deepEqual(htmlOnlyWords("<p>Adjustment: -$500</p>", "Adjustment: $500"), ["adjustment - $ 500"]);
   // Changed, swapped or removed words, signs and symbols: the HTML stays.
   for (const [html, text] of [
     ["go to evil.example now", "go to good.example now"],
     ["Refund: 420.10", "Refund: 42.10"],
     ["Deposit $500, Balance $900", "Deposit $900, Balance $500"],
     ["We do approve it", "We do not approve it"],
+    ["Age \u2265 18", "Age \u2264 18"],
     ["Change: -5%", "Change: 5%"],
     ["Budget \u274c Travel \u2705", "Budget Travel"],
   ]) {

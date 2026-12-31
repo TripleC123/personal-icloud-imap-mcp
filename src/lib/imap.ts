@@ -313,7 +313,7 @@ export interface ThreadFetchResult {
 const THREAD_SEARCH_MS = 60_000;
 
 /** Give up on a folder that has answered nothing and refused this many ids. */
-const MAX_REFUSALS = 2;
+const MAX_REFUSALS = 3;
 
 /**
  * The complete <ids> in raw header values. Header search matches any part of a

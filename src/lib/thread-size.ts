@@ -57,7 +57,7 @@ const jsonLength = (s: string) => JSON.stringify(s).length - 2;
 
 // Currency, percent, symbols and a sign before a figure change what is said, so
 // they count as words.
-const WORD = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{Sc}\p{So}%]|[-+\u2212](?=\p{N})|[\p{L}\p{M}\p{N}]+/gu;
+const WORD = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{Sc}\p{So}%\u00b1\u2260\u2264\u2265\u2248]|[-+\u2212](?=\s?[\p{Sc}\p{N}])|[\p{L}\p{M}\p{N}]+/gu;
 // What a text copy writes and the HTML does not show: link addresses, picture
 // markers and list numbers.
 const TEXT_ONLY = /[<[(]?\b(?:https?:\/\/|mailto:)[^\s<>\])]*[>\])]?|\[(?:cid|image):[^\]\n]{0,200}\]|^[ \t>]*\d{1,3}[.)](?=[ \t])/gim;
@@ -165,8 +165,9 @@ class RepeatFinder {
 
   /** Splits `text` into its own words and repeats of texts given before, then remembers it. */
   split(text: string, source: number): Piece[] {
-    if (this.total > MAX_WORDS) return [text];
-    const t = this.tokens(text);
+    // Past the cap a text is still searched for repeats, but not remembered.
+    const full = this.total > MAX_WORDS;
+    const t = this.tokens(text, !full);
     const n = t.ids.length;
     this.total += n;
     // The shortest run of words from i on that is long enough to replace.
@@ -202,6 +203,7 @@ class RepeatFinder {
     }
     pieces.push(text.slice(done));
 
+    if (full) return pieces.filter((p) => p !== "");
     const index = this.earlier.push(t) - 1;
     this.sources.push(source);
     for (let i = 0; i < hashes.length && this.seen.size < MAX_REMEMBERED; i++) {
@@ -211,13 +213,13 @@ class RepeatFinder {
   }
 
   // Quote marks at the start of a line and the line breaks themselves do not count.
-  private tokens(text: string): Tokens {
+  private tokens(text: string, learn: boolean): Tokens {
     const t: Tokens = { ids: [], start: [], end: [] };
     for (const m of text.matchAll(/(?:^|\n)[ \t>]+|\S+/g)) {
       if (m[0][0] === "\n" || (m.index === 0 && /^[ \t>]+$/.test(m[0]))) continue;
       let id = this.vocabulary.get(m[0]);
-      if (id === undefined) this.vocabulary.set(m[0], (id = this.vocabulary.size + 1));
-      t.ids.push(id);
+      if (id === undefined && learn) this.vocabulary.set(m[0], (id = this.vocabulary.size + 1));
+      t.ids.push(id ?? 0); // 0 is no remembered word
       t.start.push(m.index);
       t.end.push(m.index + m[0].length);
     }
