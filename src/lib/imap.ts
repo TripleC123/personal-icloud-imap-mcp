@@ -2,6 +2,7 @@ import { ImapFlow, type FetchMessageObject, type ListResponse, type SearchObject
 import { simpleParser, type ParsedMail } from "mailparser";
 import { decrypt } from "@/lib/crypto";
 import { viewMessage } from "@/lib/inline-images";
+import { assertKnownHost } from "@/lib/known-hosts";
 import type { MailAccount } from "@/lib/db/schema";
 
 export type AccountLike = Pick<
@@ -10,10 +11,13 @@ export type AccountLike = Pick<
 >;
 
 function buildClient(acc: AccountLike): ImapFlow {
+  assertKnownHost("imap", acc.imapHost);
   return new ImapFlow({
     host: acc.imapHost,
     port: acc.imapPort,
     secure: acc.imapSecure,
+    // Without implicit TLS, never sign in unless STARTTLS succeeds.
+    doSTARTTLS: acc.imapSecure ? undefined : true,
     auth: {
       user: acc.imapUser,
       pass: decrypt(acc.imapPasswordEnc),

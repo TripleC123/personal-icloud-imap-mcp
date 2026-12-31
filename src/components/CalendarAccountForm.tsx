@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { ICLOUD } from "@/lib/known-hosts";
 
 export interface CalendarAccountFormValues {
   label: string;
@@ -23,44 +24,13 @@ const empty: CalendarAccountFormValues = {
   isDefault: false,
 };
 
-type Preset = {
-  id: string;
-  name: string;
-  caldavUrl: string;
-  hint?: string;
-};
-
-const PRESETS: Preset[] = [
-  {
-    id: "icloud",
-    name: "iCloud",
-    caldavUrl: "https://caldav.icloud.com",
-    hint: "Use an Apple app-specific password (appleid.apple.com → Sign-In and Security).",
-  },
-  {
-    id: "fastmail",
-    name: "Fastmail",
-    caldavUrl: "https://caldav.fastmail.com",
-    hint: "Generate an app password at fastmail.com/settings/security/devicekey.",
-  },
-  {
-    id: "nextcloud",
-    name: "Nextcloud",
-    caldavUrl: "https://your-nextcloud.example/remote.php/dav",
-    hint: "Replace the host with your own Nextcloud instance.",
-  },
-  {
-    id: "ovh",
-    name: "OVH",
-    caldavUrl: "https://dav.mail.ovh.net",
-  },
-  {
-    id: "baikal",
-    name: "Baïkal / generic",
-    caldavUrl: "",
-    hint: "Paste the full base URL provided by your CalDAV server.",
-  },
-];
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
+}
 
 export function CalendarAccountForm({
   mode,
@@ -82,8 +52,6 @@ export function CalendarAccountForm({
     caldav: { ok: boolean; calendarCount: number; error: string | null };
   }>(null);
   const [testing, setTesting] = useState(false);
-  const [activePresetHint, setActivePresetHint] = useState<string | null>(null);
-
   function update<K extends keyof CalendarAccountFormValues>(
     key: K,
     v: CalendarAccountFormValues[K],
@@ -91,12 +59,8 @@ export function CalendarAccountForm({
     setValues((s) => ({ ...s, [key]: v }));
   }
 
-  function applyPreset(id: string) {
-    const p = PRESETS.find((x) => x.id === id);
-    if (!p) return;
-    if (p.caldavUrl) update("caldavUrl", p.caldavUrl);
-    setActivePresetHint(p.hint ?? null);
-  }
+  // A changed server needs the password typed again.
+  const moved = mode === "edit" && originOf(values.caldavUrl) !== originOf(initial?.caldavUrl ?? "");
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -126,7 +90,9 @@ export function CalendarAccountForm({
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error ? JSON.stringify(body.error) : `HTTP ${res.status}`);
+        throw new Error(
+          typeof body.error === "string" ? body.error : body.error ? JSON.stringify(body.error) : `HTTP ${res.status}`,
+        );
       }
       router.push("/calendars");
       router.refresh();
@@ -174,27 +140,18 @@ export function CalendarAccountForm({
         <div className="card" style={{ marginBottom: 16 }}>
           <h3 style={{ marginBottom: 8 }}>Provider preset</h3>
           <p className="muted" style={{ fontSize: 13, marginBottom: 12 }}>
-            Pre-fills the CalDAV base URL. tsdav auto-discovers the user&apos;s home calendar
-            collections from there. Google Calendar requires OAuth and is not yet supported —
-            use Fastmail / iCloud / Nextcloud with an app password.
+            This app only connects to iCloud. Use an Apple app-specific password
+            (appleid.apple.com → Sign-In and Security).
           </p>
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            {PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className="btn btn-sm"
-                onClick={() => applyPreset(p.id)}
-              >
-                {p.name}
-              </button>
-            ))}
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => update("caldavUrl", ICLOUD.caldavUrl)}
+            >
+              iCloud
+            </button>
           </div>
-          {activePresetHint && (
-            <div className="alert alert-info" style={{ marginTop: 12, fontSize: 13 }}>
-              💡 {activePresetHint}
-            </div>
-          )}
         </div>
       )}
 
@@ -206,7 +163,7 @@ export function CalendarAccountForm({
             className="input"
             value={values.label}
             onChange={(e) => update("label", e.target.value)}
-            placeholder="Personal Fastmail"
+            placeholder="Personal iCloud"
             required
           />
         </div>
@@ -229,7 +186,7 @@ export function CalendarAccountForm({
             type="url"
             value={values.caldavUrl}
             onChange={(e) => update("caldavUrl", e.target.value)}
-            placeholder="https://caldav.fastmail.com"
+            placeholder="https://caldav.icloud.com"
             required
           />
           <p className="hint" style={{ marginTop: 4 }}>
@@ -247,7 +204,12 @@ export function CalendarAccountForm({
         </div>
         <div className="field">
           <label>
-            Password {mode === "edit" && <span className="hint">(leave empty to keep)</span>}
+            Password{" "}
+            {mode === "edit" && (
+              <span className="hint">
+                {moved ? "(server changed: type the password again)" : "(leave empty to keep)"}
+              </span>
+            )}
           </label>
           <input
             className="input"
@@ -255,7 +217,7 @@ export function CalendarAccountForm({
             value={values.password}
             onChange={(e) => update("password", e.target.value)}
             autoComplete="new-password"
-            required={mode === "create"}
+            required={mode === "create" || moved}
           />
         </div>
       </div>

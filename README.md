@@ -121,16 +121,18 @@ App is now available at `http://localhost:3000`.
 
 1. Open the app, sign up with Clerk.
 2. Go to **`/accounts/new`**.
-3. Pick a **provider preset** (Gmail, Outlook, iCloud, Yahoo, Fastmail, OVH) to auto-fill hosts, ports and SSL flags — or fill them by hand.
-4. Gmail / Google Workspace: use an **app password** (`https://myaccount.google.com/apppasswords`).
+3. Click the **iCloud** preset to fill in the hosts, ports and SSL flags.
+4. Use an Apple **app-specific password** (appleid.apple.com → Sign-In and Security).
+
+**This server only connects to iCloud.** Saved passwords are sent only to `imap.mail.me.com`, `smtp.mail.me.com`, `caldav.icloud.com` and iCloud's numbered `pNN-caldav.icloud.com` servers, always encrypted. Changing a server or port asks for that password again. To allow another provider, edit `src/lib/known-hosts.ts`.
 5. Optionally paste/edit an HTML signature.
 6. Save, then click **Test** on the account card. Both IMAP and SMTP must come back green.
 
 ### 3b. Add a calendar account (optional)
 
 1. Go to **`/calendars/new`**.
-2. Pick a preset (iCloud, Fastmail, Nextcloud, OVH, Baïkal/generic) to fill the CalDAV base URL — `tsdav` auto-discovers the principal and home calendars from there.
-3. Use a provider **app password** (Apple, Fastmail, Nextcloud all expose one). Google Calendar **is not supported in v1** because Google requires OAuth 2.0 for CalDAV — see *Out of scope* below.
+2. Click the **iCloud** preset to fill the CalDAV base URL — `tsdav` auto-discovers the principal and home calendars from there.
+3. Use an Apple **app-specific password**.
 4. Save, then click **Test connection**: the badge shows the number of calendars discovered.
 
 ### 4. Connect your MCP client

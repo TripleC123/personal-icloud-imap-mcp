@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { calendarAccounts } from "@/lib/db/schema";
 import { getCurrentUserRowId } from "@/lib/auth/clerk";
 import { encrypt } from "@/lib/crypto";
+import { planCalendarUpdate } from "@/lib/account-destination";
 import { calendarAccountUpdateSchema } from "@/lib/validation/calendarAccount";
 
 export async function GET(
@@ -37,11 +38,15 @@ export async function PATCH(
   const input = parsed.data;
 
   const [existing] = await db
-    .select({ id: calendarAccounts.id })
+    .select({ caldavUrl: calendarAccounts.caldavUrl })
     .from(calendarAccounts)
     .where(and(eq(calendarAccounts.id, id), eq(calendarAccounts.userId, userId)))
     .limit(1);
   if (!existing) return NextResponse.json({ error: "not found" }, { status: 404 });
+
+  // Decided before any write, so a refused request changes nothing.
+  const destination = planCalendarUpdate(existing, input);
+  if (destination.refusal) return NextResponse.json(destination.refusal, { status: 400 });
 
   if (input.isDefault) {
     await db
@@ -50,9 +55,8 @@ export async function PATCH(
       .where(eq(calendarAccounts.userId, userId));
   }
 
-  const patch: Record<string, unknown> = { updatedAt: new Date() };
+  const patch: Record<string, unknown> = { updatedAt: new Date(), ...destination.patch };
   if (input.label !== undefined) patch.label = input.label;
-  if (input.caldavUrl !== undefined) patch.caldavUrl = input.caldavUrl;
   if (input.username !== undefined) patch.username = input.username;
   if (input.password) patch.passwordEnc = encrypt(input.password);
   if (input.defaultCalendarUrl !== undefined) {
