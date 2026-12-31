@@ -172,8 +172,21 @@ test("words of the HTML are compared with their neighbours, and as the reader se
   assert.deepEqual(htmlOnlyWords("<table><tr><td>Rent</td><td>$900</td></tr></table>", "Rent\t$900"), []);
   assert.deepEqual(htmlOnlyWords("<!-- a --><style>b{}</style><p title='c'>Hello there</p>", "Hello there"), []);
   assert.deepEqual(htmlOnlyWords("<p>Hello <!--> now</p><p>there</p>", "Hello there"), ["hello now there"]);
-  assert.deepEqual(htmlOnlyWords("<p>go to evil.example now</p>", "go to good.example now"), ["evil"]);
-  assert.deepEqual(htmlOnlyWords("<p>Refund: 420.10 or €5</p>", "Refund: 42.10 or $5"), ["refund 420", "€ 5"]);
+  assert.deepEqual(htmlOnlyWords("<p>We do not approve it. Do not reply.</p>", "We do approve it. Do not reply."), ["we do not approve it do"]);
+  assert.deepEqual(htmlOnlyWords("<ol><li>Go</li></ol>", "1. Go"), []);
+  // Changed, swapped or removed words, signs and symbols: the HTML stays.
+  for (const [html, text] of [
+    ["go to evil.example now", "go to good.example now"],
+    ["Refund: 420.10", "Refund: 42.10"],
+    ["Deposit $500, Balance $900", "Deposit $900, Balance $500"],
+    ["We do approve it", "We do not approve it"],
+    ["Change: -5%", "Change: 5%"],
+    ["Budget \u274c Travel \u2705", "Budget Travel"],
+  ]) {
+    const only = htmlOnlyWords(`<p>${html}</p>`, text);
+    if (html.includes("\u274c") || html.includes("-5")) assert.ok(only === null || only.length > 0, html);
+    else assert.equal(only, null, html);
+  }
   assert.equal(htmlOnlyWords(`<p>${writing(100)}</p>`, "Hello there"), null);
   assert.equal(htmlOnlyWords("<p>Hello</p>", ""), null);
   assert.equal(visibleText("<p>a<svg><i>b"), " a ><i>b");

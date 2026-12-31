@@ -96,7 +96,8 @@ test("a folder that refuses everything is named and soon left", async () => {
   const r = await find(1, { crossFolder: true });
   assert.deepEqual(r.found, ["INBOX 1", "Good 3"]);
   assert.deepEqual(r.foldersNotSearched, ["Bad"]);
-  assert.equal(count("Bad", "one"), 2);
+  // Two different ids, the first of them in both headers.
+  assert.equal(count("Bad", "one"), 3);
   assert.equal(count("Good", "one"), 0);
 });
 
@@ -131,6 +132,15 @@ test("part of another mail's id brings nothing in", async () => {
     },
   };
   assert.deepEqual((await find(1)).found, ["INBOX 1", "INBOX 4"]);
+});
+
+test("an id that differs only in capitals is the same id", async () => {
+  box = { INBOX: { 1: { id: "<ABCDEF@Mail.Example>" }, 2: { id: "<b@mail.example>", refs: "<ABCDEF@mail.example>", day: 2 } } };
+  answerSearch = (f, q) => {
+    const has = (m, t) => Object.entries(t.header).every(([k, v]) => ((k === "references" ? m.refs : m.id) ?? "").toLowerCase().includes(v.toLowerCase()));
+    return Object.keys(box[f]).map(Number).filter((u) => (q.or ?? [q]).some((t) => has(box[f][u], t)));
+  };
+  assert.deepEqual((await find(1)).found, ["INBOX 1", "INBOX 2"]);
 });
 
 test("too many messages: the anchor and the newest stay, copies are not counted", async () => {

@@ -312,7 +312,7 @@ export interface ThreadFetchResult {
 /** Stop starting new folder searches after this long, so the caller gets an answer. */
 const THREAD_SEARCH_MS = 60_000;
 
-/** Give up on a folder once it has refused this many searches. */
+/** Give up on a folder that has answered nothing and refused this many ids. */
 const MAX_REFUSALS = 2;
 
 /**
@@ -330,14 +330,18 @@ export function messageIds(raw: Array<string | null | undefined>): string[] {
 }
 
 const bare = (id: string) => id.replace(/^<|>$/g, "");
+/** Whether an id is long enough to search for without its brackets. */
+const distinct = (id: string) => id.length >= 10 && /^<[^<>@\s]+@[^<>@\s]+>$/.test(id);
 
 /** Whether a header block names one of the ids in full. Search also finds parts of longer ids. */
 function namesOneOf(ids: Set<string>, headers: Buffer | undefined): boolean {
-  const raw = headers?.toString("utf8") ?? "";
+  // Lower case throughout: the server's search ignores case too.
+  const raw = headers?.toString("utf8").toLowerCase() ?? "";
+  const wanted = new Set([...ids].map((id) => id.toLowerCase()));
   // Long ids are sometimes folded in the middle.
   const joined = raw.replace(/\s+/g, "");
-  for (const id of ids) if (joined.includes(id.replace(/\s+/g, ""))) return true;
-  for (const m of raw.matchAll(/[^\s<>,]+/g)) if (ids.has(`<${m[0]}>`)) return true;
+  for (const id of wanted) if (joined.includes(id.replace(/\s+/g, ""))) return true;
+  for (const m of raw.matchAll(/[^\s<>,]+/g)) if (wanted.has(`<${m[0]}>`)) return true;
   return false;
 }
 
@@ -457,8 +461,10 @@ export async function getThread(
       { header: { references: id } },
     ]);
     // Some mail carries its Message-ID without the brackets.
-    terms.push(...[...seedIds].map((id) => ({ header: { "message-id": bare(id) } })));
-    if (ownId && !anchorEnv.envelope?.messageId?.includes("<")) terms.push({ header: { references: bare(ownId) } });
+    terms.push(...[...seedIds].filter(distinct).map((id) => ({ header: { "message-id": bare(id) } })));
+    if (ownId && distinct(ownId) && !anchorEnv.envelope?.messageId?.includes("<")) {
+      terms.push({ header: { references: bare(ownId) } });
+    }
     if (terms.length) {
       let combined = true;
       for (const f of folders) {
@@ -468,13 +474,19 @@ export async function getThread(
           if (uids && (f !== folder || !ownId || uids.includes(uid))) continue;
           if (uids) combined = false;
         }
-        let refused = 0;
+        const refused = new Set<string>();
+        let answered = false;
         for (const t of terms) {
           const uids = await searchIn(f, t);
           if (uids === undefined) break;
-          if (uids) continue;
+          if (uids) {
+            answered = true;
+            continue;
+          }
           foldersNotSearched.add(f);
-          if (++refused >= MAX_REFUSALS) break;
+          // One odd id can be refused; a folder that answers nothing is left.
+          refused.add(bare(String(Object.values(t.header ?? {})[0])));
+          if (!answered && refused.size >= MAX_REFUSALS) break;
         }
       }
     }
@@ -492,12 +504,18 @@ export async function getThread(
         found.push({ entry: { folder, uid }, time: Infinity });
         if (ownId) seenIds.add(ownId);
       }
-      const uids = [...entries.keys()];
+      // The anchor, then the newest: what a cut-off lookup still has to hold.
+      const anchorFirst = (u: number) => Number(f === folder && u === uid);
+      const uids = [...entries.keys()].sort((a, b) => anchorFirst(b) - anchorFirst(a) || b - a);
       if (!uids.length) continue;
       const lock = await client.getMailboxLock(f);
       const here: Found[] = [];
       try {
         for (let i = 0; i < uids.length; i += 500) {
+          if (i && Date.now() > deadline) {
+            foldersNotSearched.add(f);
+            break;
+          }
           const range = uidRange(uids.slice(i, i + 500));
           const query = { envelope: true, internalDate: true, headers: ["message-id", "in-reply-to", "references"] };
           for await (const msg of client.fetch(range, query, { uid: true })) {

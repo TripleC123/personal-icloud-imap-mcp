@@ -13,6 +13,8 @@ export const THREAD_BUDGET = 120_000;
 const MAX_COMPARED = 300_000;
 const MAX_SEARCHED = 1_000_000;
 const MAX_REMEMBERED = 1_000_000;
+/** Words compared in one answer. More would take too much memory. */
+const MAX_WORDS = 1_000_000;
 /** With more differences than this the HTML says something else, and stays. */
 const MAX_HTML_ONLY = 40;
 /** A label takes about 130 characters, so replacing less gains little. */
@@ -53,8 +55,16 @@ const jsonLength = (s: string) => JSON.stringify(s).length - 2;
 
 // ── Step 2: HTML that says the same as the text ─────────────────────────────
 
-const WORD = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{Sc}]|[\p{L}\p{M}\p{N}]+/gu;
-const URL_IN_TEXT = /[<[(]?\b(?:https?:\/\/|mailto:)[^\s<>\])]*[>\])]?/gi;
+// Currency, percent, symbols and a sign before a figure change what is said, so
+// they count as words.
+const WORD = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{Sc}\p{So}%]|[-+\u2212](?=\p{N})|[\p{L}\p{M}\p{N}]+/gu;
+// What a text copy writes and the HTML does not show: link addresses, picture
+// markers and list numbers.
+const TEXT_ONLY = /[<[(]?\b(?:https?:\/\/|mailto:)[^\s<>\])]*[>\])]?|\[(?:cid|image):[^\]\n]{0,200}\]|^[ \t>]*\d{1,3}[.)](?=[ \t])/gim;
+const URL_ANY = /\b(?:https?:\/\/|mailto:)[^\s<>\])"']+/gi;
+const HREF = /\bhref\s{0,9}=\s{0,9}["']?((?:https?:\/\/|mailto:)[^"'\s>]+)/gi;
+/** Words shown beside an HTML-only one, so that it is clear where it belongs. */
+const BESIDE = 3;
 const NAMED: Record<string, string> = {
   nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", rsquo: "'", lsquo: "'", ldquo: '"', rdquo: '"',
   ndash: "-", mdash: "-", hellip: "...", euro: "€", pound: "£", zwnj: "", shy: "",
@@ -84,46 +94,41 @@ function words(s: string): string[] | null {
 }
 
 /**
- * The words the reader of the HTML sees and the reader of the text does not,
- * neighbours joined, or null when there are too many or it cannot be told. A
- * word counts as present only next to a neighbour it also has in the text.
+ * The words only the reader of the HTML sees, each run shown with its
+ * neighbours. Null when the HTML must stay: the text has a word the HTML does
+ * not (something was changed, moved or removed), there is too much to list, or
+ * it cannot be told.
  */
 export function htmlOnlyWords(html: string, text: string): string[] | null {
   if (html.length > MAX_COMPARED * 4 || text.length > MAX_COMPARED) return null;
   const visible = visibleText(html);
   const shown = visible.length > MAX_COMPARED ? null : words(decodeEntities(visible));
-  const written = words(text);
-  // The text copy writes link addresses between the words.
-  const unlinked = words(text.replace(URL_IN_TEXT, " "));
-  if (!shown || !written || !unlinked || (!written.length && shown.length)) return null;
+  const written = words(text.replace(TEXT_ONLY, " "));
+  if (!shown || !written || (!written.length && shown.length)) return null;
 
-  const ids = new Map<string, number>();
-  const pairs = new Set<number>();
-  const pair = (a: number, b: number) => a * 2 ** 26 + b;
-  for (const list of [written, unlinked]) {
-    let last = -1;
-    for (const w of list) {
-      let id = ids.get(w);
-      if (id === undefined) ids.set(w, (id = ids.size));
-      if (last >= 0) pairs.add(pair(last, id));
-      last = id;
-    }
-  }
-  const id = shown.map((w) => ids.get(w) ?? -1);
-  const together = (i: number) => id[i] >= 0 && id[i + 1] >= 0 && pairs.has(pair(id[i], id[i + 1]));
-  const phrases: string[] = [];
+  const runs: Array<[from: number, to: number]> = [];
+  let j = 0;
   let missing = 0;
-  let length = 0;
-  let previous = -2;
   for (let i = 0; i < shown.length; i++) {
-    if (id[i] >= 0 && (shown.length === 1 || (i > 0 && together(i - 1)) || (i + 1 < shown.length && together(i)))) continue;
-    length += shown[i].length;
-    if (++missing > MAX_HTML_ONLY || length > 1000) return null;
-    if (previous === i - 1) phrases[phrases.length - 1] += ` ${shown[i]}`;
-    else phrases.push(shown[i]);
-    previous = i;
+    if (j < written.length && shown[i] === written[j]) {
+      j++;
+      continue;
+    }
+    if (++missing > MAX_HTML_ONLY) return null;
+    const last = runs.at(-1);
+    if (last && last[1] === i - 1) last[1] = i;
+    else runs.push([i, i]);
   }
-  return missing > 10 && missing * 2 > shown.length ? null : phrases;
+  if (j < written.length || (missing > 10 && missing * 2 > shown.length)) return null;
+  const phrases = runs.map(([from, to]) => shown.slice(Math.max(0, from - BESIDE), to + 1 + BESIDE).join(" "));
+  return phrases.join("").length > 1500 ? null : phrases;
+}
+
+/** Whether the HTML links somewhere the text does not write out. */
+export function hasUnwrittenLink(html: string, text: string): boolean {
+  const written = new Set(text.match(URL_ANY));
+  for (const m of html.matchAll(HREF)) if (!written.has(decodeEntities(m[1]))) return true;
+  return false;
 }
 
 // ── Step 3: exact repeats of an earlier message ─────────────────────────────
@@ -156,10 +161,14 @@ class RepeatFinder {
   private earlier: Tokens[] = [];
   private sources: number[] = [];
 
+  private total = 0;
+
   /** Splits `text` into its own words and repeats of texts given before, then remembers it. */
   split(text: string, source: number): Piece[] {
+    if (this.total > MAX_WORDS) return [text];
     const t = this.tokens(text);
     const n = t.ids.length;
+    this.total += n;
     // The shortest run of words from i on that is long enough to replace.
     const hashes = this.windows(t);
     const pieces: Piece[] = [];
@@ -320,7 +329,11 @@ export async function shortenThread<A extends Answer>(
     const extra = htmlOnlyWords(m.html, m.text);
     if (!extra) continue;
     const words = extra.length ? { wordsOnlyInHtml: extra } : {};
-    const said = extra.length ? "Left out: the text says the same, but for the words listed here." : "Left out: the text has the same words.";
+    const links = hasUnwrittenLink(m.html, m.text) ? " Some link addresses are only in the HTML; get_message has them." : "";
+    const said =
+      (extra.length
+        ? "Left out: the text has the same words, but for those in wordsOnlyInHtml, shown with their neighbours."
+        : "Left out: the text has the same words.") + links;
     change(i, { html: null }, { html: said, ...words });
   }
   if (fits()) return finish();
