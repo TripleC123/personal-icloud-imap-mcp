@@ -31,7 +31,7 @@ export interface MessageView {
 // and no two repeats in one can claim the same character.
 const START = /data:image\//gi;
 const HEADER = /data:(image\/[a-z0-9.+-]{1,50})((?:;[^;,<>]{0,200}){0,10})(?:,|&#44;)/iy;
-const BASE64_RUN = /[a-z0-9+/=]+|%[0-9a-f]{2}|&#(?:43|47|61|x2b|x2f|x3d);/iy;
+const BASE64_RUN = /[a-z0-9+/=]+|%(?!2[278]|3[ce])[0-9a-f]{2}|&#(?:43|47|61|x2b|x2f|x3d);/iy;
 // One gap inside a folded URL: spaces, line ends with any "> " quoting that
 // follows them, or an entity standing for either.
 const GAP = /[ \t]+|[\r\n][ \t\r\n>]*|&#(?:9|10|13|x0?[9ad]);/iy;
@@ -41,7 +41,7 @@ const SVG_OPEN = /\s*(?:<|%3c|&lt;)(?:svg|\?xml|%3fxml)/iy;
 /** Less base64 than this is an example or a placeholder, not a picture. */
 const MIN_BASE64 = 64;
 
-type OnImage = (contentType: string, content: Buffer, isBase64: boolean) => string;
+type OnImage = (contentType: string, content: Buffer) => string;
 
 function at(re: RegExp, s: string, pos: number): string | null {
   re.lastIndex = pos;
@@ -127,10 +127,8 @@ function decodeBase64(payload: string): Buffer {
 const ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&", "#34": '"', "#39": "'" };
 
 // Pictures written as text, which in practice means SVG.
-function decodeText(payload: string, isHtml: boolean): Buffer {
-  const s = isHtml
-    ? payload.replace(/&(lt|gt|quot|apos|amp|#34|#39);/g, (_, name) => ENTITIES[name])
-    : payload;
+function decodeText(payload: string): Buffer {
+  const s = payload.replace(/&(lt|gt|quot|apos|amp|#34|#39);/g, (_, name) => ENTITIES[name]);
   try {
     return Buffer.from(decodeURIComponent(s));
   } catch {
@@ -146,7 +144,7 @@ function replaceDataImages(s: string, isHtml: boolean, onImage: OnImage): string
   for (let m = START.exec(s); m; m = START.exec(s)) {
     const start = m.index;
     const next = start + 5;
-    if (/[a-z0-9]/i.test(s[start - 1] ?? "")) continue;
+    if (/[a-z0-9]$/i.test(s.slice(Math.max(0, start - 3), start).replace(/%2[278]$/, ""))) continue;
     HEADER.lastIndex = start;
     const header = HEADER.exec(s);
     START.lastIndex = next;
@@ -160,19 +158,19 @@ function replaceDataImages(s: string, isHtml: boolean, onImage: OnImage): string
       end = (closer ? enclosedEnd(s, from, closer) : null) ?? bareEnd(s, from);
       if (end - from < MIN_BASE64) continue;
     } else {
-      // Anything else after a comma may be writing, and is left alone.
-      const found = type === "image/svg+xml" ? svgEnd(s, start, from) : null;
+      // A picture written out as text could hold a sentence, so it goes only where
+      // the reader never sees it. In plain text the reader sees everything; base64
+      // inside such a picture is still found as the search goes on.
+      const hidden = hiddenEnd && type === "image/svg+xml" ? hiddenEnd(start) : null;
+      const found = hidden === null ? null : svgEnd(s, start, from);
       START.lastIndex = next; // svgEnd moved it
-      if (found === null) continue;
-      // A picture written out as text could hold a sentence, so in HTML it goes
-      // only where the reader never sees it.
-      if (hiddenEnd && found > (hiddenEnd(start) ?? -1)) continue;
+      if (found === null || hidden === null || found > hidden) continue;
       end = found;
     }
     START.lastIndex = end;
     const payload = s.slice(from, end);
-    const content = isBase64 ? decodeBase64(payload) : decodeText(payload, isHtml);
-    out.push(s.slice(done, start), onImage(type, content, isBase64));
+    const content = isBase64 ? decodeBase64(payload) : decodeText(payload);
+    out.push(s.slice(done, start), onImage(type, content));
     done = end;
   }
   if (done === 0) return s;
@@ -296,11 +294,11 @@ export async function viewMessage(source: Buffer, hurry = false): Promise<Messag
   let known: Map<string, number> | null = null;
   let written = 0;
 
-  const onImage = (mayList: boolean): OnImage => (type, content) => {
+  const onImage: OnImage = (type, content) => {
     known ??= new Map(files.map((f, i) => [digest(f.contentType, f.content), i]));
     const key = digest(type, content);
     let index = known.get(key);
-    if (index === undefined && mayList && content.length > LIST_OVER_BYTES) {
+    if (index === undefined && content.length > LIST_OVER_BYTES) {
       const sub = type.slice("image/".length);
       const ext = sub === "jpeg" ? "jpg" : sub.split("+")[0];
       index = files.length;
@@ -324,19 +322,11 @@ export async function viewMessage(source: Buffer, hurry = false): Promise<Messag
       const i = attached.findIndex((a) => a.cid === cid && /^image\/\w+$/i.test(a.contentType));
       return i < 0 ? link : note(files[i].contentType, files[i].size, i);
     });
-    html = omitEncoded(replaceDataImages(linked, true, onImage(true)), true);
+    html = omitEncoded(replaceDataImages(linked, true, onImage), true);
   }
-  // The text copy of an HTML body may have re-wrapped a text picture, which
-  // would list it twice, so there only base64 pictures can add to the list.
-  const hasHtml = html !== null;
   const text =
     parsed.text === undefined || parsed.text === null
       ? null
-      : omitEncoded(
-          replaceDataImages(parsed.text, false, (type, content, isBase64) =>
-            onImage(isBase64 || !hasHtml)(type, content, isBase64),
-          ),
-          false,
-        );
+      : omitEncoded(replaceDataImages(parsed.text, false, onImage), false);
   return { parsed, html, text, files };
 }

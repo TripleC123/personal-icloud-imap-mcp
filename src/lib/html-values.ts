@@ -1,4 +1,4 @@
-// Tells which parts of an HTML body are never shown as writing.
+// Tells which parts of an HTML body are never shown as writing, and which may be.
 
 const SPACE = /[\t\n\f\r ]/;
 const TAG = /<(\/?)([a-z][^\t\n\f\r />]*)/iy;
@@ -12,12 +12,25 @@ const RAW = /^(?:style|title|textarea|xmp|iframe|noembed|noframes)$/i;
 // always "may be shown", which only ever leaves something in the HTML.
 const GIVE_UP = /^(?:svg|math|script|noscript|plaintext|select)$/i;
 
+// Tags that can stand inside a word. Any other tag separates two words.
+const INLINE = /^(?:a|abbr|b|big|code|em|font|i|ins|mark|o:p|s|small|span|strike|strong|sub|sup|tt|u|wbr)$/i;
+
+/**
+ * The writing in a page, as one string. When in doubt it holds too much: what
+ * follows a tag that is hard to follow comes back as it is, tags and all.
+ */
+export function visibleText(s: string): string {
+  const out: string[] = [];
+  hiddenEnds(s, (piece) => out.push(piece))(s.length);
+  return out.join("");
+}
+
 /**
  * For positions asked in rising order: where the attribute value or <style>
  * block holding that position ends, or null when it may be visible writing.
  * It reads the page once, by the rules browsers use to split HTML into tags.
  */
-export function hiddenEnds(s: string): (pos: number) => number | null {
+export function hiddenEnds(s: string, see?: (writing: string) => void): (pos: number) => number | null {
   let i = 0;
   let inTag = false;
   let element = ""; // set while in the start tag of an element with raw contents
@@ -38,7 +51,9 @@ export function hiddenEnds(s: string): (pos: number) => number | null {
       if (element) rawContents();
       return;
     }
+    const name = i;
     i = skip(NAME, i);
+    const isAlt = see && /^alt$/i.test(s.slice(name, Math.min(i, name + 4)));
     const equals = skip(SPACES, i);
     if (s[equals] !== "=") return;
     i = skip(SPACES, equals + 1);
@@ -51,6 +66,7 @@ export function hiddenEnds(s: string): (pos: number) => number | null {
       from = i;
       i = to = skip(UNQUOTED, i);
     }
+    if (isAlt) see?.(` ${s.slice(from, to)} `);
   }
 
   function rawContents() {
@@ -58,17 +74,23 @@ export function hiddenEnds(s: string): (pos: number) => number | null {
     close.lastIndex = i;
     const end = close.exec(s)?.index ?? s.length;
     if (/^style$/i.test(element)) [from, to] = [i, end];
+    else see?.(` ${s.slice(i, end)} `);
     i = end;
     element = "";
   }
 
   function text() {
+    const start = i;
     i = found(s.indexOf("<", i));
+    see?.(s.slice(start, i));
     TAG.lastIndex = i;
     const tag = TAG.exec(s);
     if (tag) {
       i += tag[0].length;
-      if (GIVE_UP.test(tag[2])) i = s.length;
+      if (GIVE_UP.test(tag[2])) {
+        see?.(` ${s.slice(i)}`);
+        i = s.length;
+      } else if (!INLINE.test(tag[2])) see?.(" ");
       inTag = true;
       element = !tag[1] && RAW.test(tag[2]) ? tag[2] : "";
     } else if (s.startsWith("<!--", i)) {
@@ -79,7 +101,10 @@ export function hiddenEnds(s: string): (pos: number) => number | null {
       i = end || s.length;
     } else if (/^<[!?/]/.test(s.slice(i, i + 2))) {
       i = found(s.indexOf(">", i)) + 1;
-    } else i++;
+    } else {
+      see?.(s.slice(i, i + 1));
+      i++;
+    }
   }
 
   return (pos) => {

@@ -311,9 +311,11 @@ test("a separator line after a picture stays", () => {
   }
 });
 
-test("an SVG with brackets inside url() is replaced whole", () => {
-  const out = omitDataImages(`url("data:image/svg+xml;utf8,<svg><g transform='rotate(45)'/></svg>") end`);
-  assert.match(out, /^url\("omitted-image:image\/svg\+xml;size=\d+B"\) end$/);
+test("an SVG with brackets inside url() is replaced whole", async () => {
+  const { html } = await viewMessage(
+    htmlMail(`<style>a{b:url("data:image/svg+xml;utf8,<svg><g transform='rotate(45)'/></svg>")}</style> end`),
+  );
+  assert.match(html, /^<style>a\{b:url\("omitted-image:image\/svg\+xml;size=\d+B"\)\}<\/style> end$/);
 });
 
 test("pictures are listed only when over 20 KB", async () => {
@@ -500,5 +502,28 @@ test("a picture written as text is still replaced in an attribute or a style blo
     [`<td style="background:url(data:image/svg+xml,%3Csvg%3E%3C/svg%3E)">`, /url\(omitted-image:[^)]*\)">/],
   ]) {
     assert.match((await viewMessage(rawHtml(body))).html, expected);
+  }
+});
+
+test("plain text keeps every word of a text SVG, and base64 inside one is still replaced", async () => {
+  const wraps = [
+    "(data:image/svg+xml,<svg> Pay $900 </svg>)",
+    "(data:image/svg+xml,<svg Pay $900>)",
+    "[data:image/svg+xml;utf8,<svg><!-- Pay $900 --></svg>]",
+    '"data:image/svg+xml,%3Csvg%3E Pay $900 %3C/svg%3E"',
+  ];
+  for (const text of wraps) {
+    const view = await viewMessage(mail("Content-Type: text/plain; charset=utf-8", text));
+    assert.equal(view.text.trim(), text);
+    assert.equal(view.files.length, 0);
+    assert.equal(omitDataImages(text), text);
+  }
+  for (const [open, close] of [['"', '"'], ["%22", "%22"], ["'", "'"], ["", ""]]) {
+    const picture = `${open}data:image/png;base64,${b64(PNG)}${close}`;
+    const text = `(data:image/svg+xml,<svg> Pay $900 <image href=${picture} /> by Friday </svg>)`;
+    const view = await viewMessage(mail("Content-Type: text/plain; charset=utf-8", text));
+    assert.match(view.text, /Pay \$900 .*omitted-image:image\/png;size=30KB;attachment=0.* by Friday/);
+    assert.ok(!/[a-z0-9+/]{100}/i.test(view.text), view.text.slice(0, 300));
+    assert.ok(view.text.length < 200);
   }
 });
