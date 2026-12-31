@@ -215,3 +215,15 @@ test("the second look is bounded, and stays between 1970 and 9999", async () => 
   await list("1970-01-01T00:00:00Z", "9999-12-31T23:59:59Z");
   assert.deepEqual(queries[1], ["19700101T000000Z", "99991231T235959Z"]);
 });
+
+test("an unmoved occurrence the server left out is not added", async () => {
+  // As with an all-day date the server reads in another timezone: the series has
+  // a move elsewhere, and the server does not count the ordinary slot here.
+  const f = weekly();
+  const slot = half("2026-12-18T05:00:00Z");
+  f.plain = f.plain.filter(([start]) => start !== slot[0]);
+  files = [f];
+  const window = ["2026-12-18T00:00:00Z", "2026-12-18T12:00:00Z"];
+  assert.deepEqual((await list(...window)).events, []);
+  assert.deepEqual(await free(...window), [{ start: "2026-12-18T00:00:00.000Z", end: "2026-12-18T12:00:00.000Z" }]);
+});

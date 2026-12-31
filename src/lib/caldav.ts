@@ -422,6 +422,8 @@ function expandOccurrences(
   calendarUrl: string,
   rangeStart: Date,
   rangeEnd: Date,
+  // Told when a listed occurrence takes its times from an override.
+  onOverride?: () => void,
 ): ExpandedOccurrence[] {
   const data = typeof obj.data === "string" ? obj.data : null;
   if (!data) return [];
@@ -457,6 +459,7 @@ function expandOccurrences(
       allDay: event.startDate.isDate === true,
       recurrenceId: start.toISOString(),
     });
+    if (vevent.hasProperty("recurrence-id")) onOverride?.();
     return out;
   }
   // Slots are walked in order, but an override can move one either way. So go on
@@ -495,6 +498,7 @@ function expandOccurrences(
       }
       const end = timeAsUtcDate(endDate, endTz);
       if (end <= rangeStart) continue;
+      if (item !== event) onOverride?.();
       out.push({
         uid: event.uid ?? "",
         url: obj.url,
@@ -534,13 +538,14 @@ export interface ListEventsResult {
 
 // iCloud leaves a repeating event out when the window holds only the new time of
 // a moved occurrence, but not when it also holds an ordinary one. So look again
-// this far around the window. 18 days reach an ordinary slot from anywhere in a
-// series that repeats at least every five weeks, which covers monthly ones.
+// this far around the window. 18 days reach an ordinary slot from anywhere in an
+// unbroken series that repeats at least every five weeks. Longer moves in rarer
+// or gappy series can still be missed.
 const MOVED_PAD_MS = 18 * 86_400_000;
 const LAST_DATE_MS = Date.UTC(9999, 11, 31, 23, 59, 59);
 
-// Events that the server left out of `found` but that do have an occurrence in
-// the window. Only what is new is downloaded.
+// Events that the server left out of `found` but that do have an overridden
+// occurrence in the window. Only what is new is downloaded.
 async function fetchMovedIntoWindow(
   client: DAVClient,
   calendar: DAVCalendar,
@@ -565,8 +570,13 @@ async function fetchMovedIntoWindow(
     // Without an override nothing was moved, and the server's answer stands.
     if (typeof object.data !== "string" || !/^RECURRENCE-ID[;:]/im.test(object.data)) continue;
     try {
-      const occurrences = expandOccurrences(object, opts.calendarUrl, opts.timeMin, opts.timeMax);
-      if (occurrences.length > 0) moved.push({ object, occurrences });
+      // Unmoved occurrences alone are no reason to overrule the server, which
+      // may read all-day dates in another timezone than we do.
+      let overridden = false;
+      const occurrences = expandOccurrences(object, opts.calendarUrl, opts.timeMin, opts.timeMax, () => {
+        overridden = true;
+      });
+      if (overridden) moved.push({ object, occurrences });
     } catch {
       // The server did not list this event, so it must not fail the query.
       console.warn(`Could not check an event near the window: ${object.url}`);
